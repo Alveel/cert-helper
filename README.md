@@ -40,13 +40,19 @@ plain `uv tool install cert-helper`.
 
 ## Configure
 
-The subject fields (country, organisation, …) come from a settings file:
+The subject fields (country, organisation, …) come from a settings file.
+`init` asks for them and writes the file (on Linux,
+`~/.config/cert-helper/settings.yaml`, or `--settings PATH`). Empty answers
+leave the field out.
 
 ```shell
-cert-helper init   # writes ~/.config/cert-helper/settings.yaml (Linux)
+cert-helper init
+
+# Without questions
+cert-helper init --country NL --organization "Foo Bar Ltd."
 ```
 
-Edit it to match your organisation. The file describes each field.
+`init` refuses to overwrite an existing file; pass `--force` to redo it.
 
 The settings file is looked up in this order:
 
@@ -54,7 +60,7 @@ The settings file is looked up in this order:
 2. `./settings.yaml` in the current directory
 3. the per-user file (`cert-helper --help` shows its path on your system)
 
-If none exists, create one with `cert-helper init`.
+If none exists, `request` stops and asks you to run `cert-helper init`.
 
 To share your organisation's settings, keep one `settings.yaml` somewhere
 colleagues can reach and point `CERT_HELPER_SETTINGS` at it, or have everyone
@@ -62,22 +68,26 @@ copy it to their per-user location.
 
 ## Use
 
+1. `cert-helper request` creates a private key and CSR.
+2. Send the CSR to your CA.
+3. Use the certificate your CA sends back together with the private key.
+
 ```shell
 # Key + CSR for one or more domains (first is the common name)
-cert-helper create -d example.org -d www.example.org
+cert-helper request -d example.org -d www.example.org
 
 # Wildcard, RSA key, plus a self-signed certificate valid for 90 days
-cert-helper create -d '*.example.org' -d example.org -t rsa --sign -v 90
+cert-helper request -d '*.example.org' -d example.org -t rsa --sign -v 90
 
 # New CSR (e.g. after changing settings) for an existing key
-cert-helper create -d example.org --key path/to/example.org.key.pem
+cert-helper request -d example.org --key path/to/example.org.key.pem
 
 # Answer questions instead
 cert-helper interactive
 ```
 
 Global options (`-o`, `--settings`, `--debug`) go before the command:
-`cert-helper -o DIR create …`.
+`cert-helper -o DIR request …`. `cert-helper COMMAND --help` shows examples.
 
 The CSR (and certificate) are printed to stdout. Each run writes to a new
 directory under `./out/` (change with `-o DIR` or `$CERT_HELPER_OUTPUT`),

@@ -17,7 +17,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
-from yaml import YAMLError, safe_load
+from yaml import YAMLError, safe_dump, safe_load
 
 APP_NAME = "cert-helper"
 SETTINGS_ENV = "CERT_HELPER_SETTINGS"
@@ -43,19 +43,22 @@ NAMEOID_FIELDS = {
     "ORGANIZATIONAL_UNIT": NameOID.ORGANIZATIONAL_UNIT_NAME,
 }
 
-DEFAULT_SETTINGS = """\
-# cert-helper settings
-#
-# Subject fields used for every CSR and self-signed certificate.
-# The common name (CN) is always the first domain you pass.
-# Every field is optional: remove or empty a line to leave it out.
-nameoid:
-  COUNTRY_NAME: NL
-  STATE_OR_PROVINCE_NAME: Noord-Holland
-  LOCALITY_NAME: Amsterdam
-  ORGANIZATION_NAME: Foo Bar Ltd.
-  # Public CAs no longer accept OU; only set it for internal/private CAs.
-  # ORGANIZATIONAL_UNIT: Department of Redundancy Department
+# `init` option, prompt and option help per settings key, in subject order.
+INIT_FIELDS = {
+    "COUNTRY_NAME": ("country", "Country (2-letter code)", "Subject C (2 letters)."),
+    "STATE_OR_PROVINCE_NAME": ("state", "State or province", "Subject ST."),
+    "LOCALITY_NAME": ("locality", "Locality (city)", "Subject L."),
+    "ORGANIZATION_NAME": ("organization", "Organisation", "Subject O."),
+    "ORGANIZATIONAL_UNIT": (
+        "organizational-unit",
+        "Organisational unit (internal CAs only)",
+        "Subject OU.",
+    ),
+}
+
+SETTINGS_HEADER = f"""\
+# cert-helper settings: subject fields for every CSR and self-signed certificate.
+# The common name (CN) is always the first domain. Redo with '{APP_NAME} init --force'.
 """
 
 # One DNS label: alphanumerics and hyphens, not starting or ending with a hyphen.
@@ -85,14 +88,11 @@ def find_settings(explicit: Path | None = None) -> Path | None:
     return None
 
 
-def write_default_settings(path: Path, force: bool = False) -> None:
-    """Write a settings file with example defaults."""
-    if path.exists() and not force:
-        raise click.ClickException(
-            f"Settings file {path} already exists. Use --force to overwrite it."
-        )
+def write_settings(path: Path, nameoid: Nameoid) -> None:
+    """Write ``nameoid`` to a settings file, replacing any existing one."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(DEFAULT_SETTINGS, encoding="utf-8")
+    body = safe_dump({"nameoid": nameoid}, sort_keys=False, allow_unicode=True)
+    path.write_text(SETTINGS_HEADER + body, encoding="utf-8")
 
 
 def load_settings(explicit: Path | None = None) -> Nameoid:
@@ -354,19 +354,87 @@ def _domains_or_fail(values: tuple[str, ...]) -> list[str]:
 @click.version_option(package_name=APP_NAME)
 @click.pass_context
 def cli(ctx: click.Context, settings_path: Path | None, output_dir: Path, debug: bool):
-    """Create private keys, CSRs and self-signed certificates."""
+    """Create private keys and certificate signing requests (CSRs).
+
+    \b
+    Workflow:
+      0. cert-helper init                     once: save your organisation's details
+      1. cert-helper request -d example.org   create a private key and CSR
+      2. send the CSR to your CA
+      3. use the certificate your CA sends back together with the private key
+
+    Run 'cert-helper COMMAND --help' for details and examples.
+    """
     configure_logging(debug)
     ctx.obj = AppContext(settings_path=settings_path, output_dir=output_dir)
 
 
+class SubjectField(click.ParamType):
+    """A subject field value; empty means leave it out."""
+
+    name = "text"
+
+    def __init__(self, field: str):
+        self.oid = NAMEOID_FIELDS[field]
+
+    def convert(self, value, param, ctx):
+        value = value.strip()
+        if value:
+            try:
+                x509.NameAttribute(self.oid, value)
+            except ValueError as err:
+                self.fail(str(err), param, ctx)
+        return value
+
+
+def prompt_subject() -> Nameoid:
+    """Ask for each subject field; empty answers are returned as ''."""
+    click.echo("Your organisation's details. Leave a field empty to omit it.", err=True)
+    return {
+        field: click.prompt(
+            text,
+            type=SubjectField(field),
+            default="",
+            show_default=False,
+            err=True,
+        )
+        for field, (_, text, _) in INIT_FIELDS.items()
+    }
+
+
+def _subject_options(func):
+    for field, (option, _, help_text) in reversed(INIT_FIELDS.items()):
+        func = click.option(
+            f"--{option}", field, type=SubjectField(field), help=help_text
+        )(func)
+    return func
+
+
 @cli.command()
+@_subject_options
 @click.option("--force", is_flag=True, help="Overwrite an existing settings file.")
 @click.pass_obj
-def init(app: AppContext, force: bool):
-    """Write a settings file with example defaults (to --settings if given)."""
+def init(app: AppContext, force: bool, **fields: str | None):
+    """Save your organisation's details to the settings file.
+
+    Asks for each subject field, or takes them as options without asking.
+    Writes to --settings if given, otherwise to the per-user settings file.
+
+    \b
+    Examples:
+      cert-helper init
+      cert-helper init --country NL --organization "Foo Bar Ltd."
+      cert-helper --settings team.yaml init --force
+    """
     target = app.settings_path or user_settings_path()
-    write_default_settings(target, force=force)
-    click.echo(f"Created {target}. Edit it to match your organisation.", err=True)
+    if target.exists() and not force:
+        raise click.ClickException(
+            f"Settings file {target} already exists. Use --force to overwrite it."
+        )
+    if all(v is None for v in fields.values()):
+        fields = prompt_subject()
+    write_settings(target, {k: v for k, v in fields.items() if v})
+    click.echo(f"Saved {target}. Next: {APP_NAME} request -d DOMAIN", err=True)
 
 
 @cli.command()
@@ -403,7 +471,7 @@ def init(app: AppContext, force: bool):
     help="Self-signed certificate validity, in days.",
 )
 @click.pass_obj
-def create(
+def request(
     app: AppContext,
     domain: tuple[str, ...],
     key_path: Path | None,
@@ -411,9 +479,18 @@ def create(
     sign: bool,
     validity: int,
 ):
-    """Create a key and CSR (and optionally a self-signed certificate).
+    """Create a private key and CSR to send to your CA.
 
-    Each run writes to a new directory OUTPUT_DIR/<domain>/<UTC time>/.
+    The first domain is the common name. Each run writes to a new directory
+    OUTPUT_DIR/<domain>/<UTC time>/. With --sign, also create a self-signed
+    certificate for testing.
+
+    \b
+    Examples:
+      cert-helper request -d example.org -d www.example.org
+      cert-helper request -d '*.example.org' -d example.org -t rsa
+      cert-helper request -d example.org --sign -v 90
+      cert-helper request -d example.org --key path/to/example.org.key.pem
     """
     if key_path and key_type:
         raise click.UsageError("--type only applies to new keys, not --key.")

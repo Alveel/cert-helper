@@ -9,9 +9,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
+from yaml import safe_load
 
 from cert_helper import cli as cli_module
-from cert_helper.cli import DEFAULT_SETTINGS, cli
+from cert_helper.cli import cli
 
 SETTINGS = """\
 nameoid:
@@ -26,9 +27,16 @@ def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for var in ("CERT_HELPER_SETTINGS", "CERT_HELPER_OUTPUT", "CERT_HELPER_DEBUG"):
         monkeypatch.delenv(var, raising=False)
+    user_settings = tmp_path / "user" / "settings.yaml"
+    monkeypatch.setattr(cli_module, "user_settings_path", lambda: user_settings)
     settings = tmp_path / "settings.yaml"
     settings.write_text(SETTINGS)
-    return {"settings": settings, "out": tmp_path / "out", "tmp": tmp_path}
+    return {
+        "settings": settings,
+        "user_settings": user_settings,
+        "out": tmp_path / "out",
+        "tmp": tmp_path,
+    }
 
 
 @pytest.fixture
@@ -45,6 +53,16 @@ def run(env, *args, input=None):
     return runner.invoke(
         cli,
         ["--settings", str(env["settings"]), "--output-dir", str(env["out"]), *args],
+        input=input,
+        catch_exceptions=False,
+    )
+
+
+def run_without_settings_option(env, *args, input=None):
+    runner = CliRunner()
+    return runner.invoke(
+        cli,
+        ["--output-dir", str(env["out"]), *args],
         input=input,
         catch_exceptions=False,
     )
@@ -68,8 +86,8 @@ def sans(obj):
     return ext.value.get_values_for_type(x509.DNSName)
 
 
-def test_create_writes_key_and_csr(env):
-    result = run(env, "create", "-d", "example.org", "-d", "www.example.org")
+def test_request_writes_key_and_csr(env):
+    result = run(env, "request", "-d", "example.org", "-d", "www.example.org")
     assert result.exit_code == 0, result.output
 
     [directory] = run_dirs(env, "example.org")
@@ -93,7 +111,7 @@ def test_create_writes_key_and_csr(env):
 
 
 def test_wildcard_uses_safe_directory(env):
-    result = run(env, "create", "-d", "*.example.org", "-d", "example.org")
+    result = run(env, "request", "-d", "*.example.org", "-d", "example.org")
     assert result.exit_code == 0, result.output
     [directory] = run_dirs(env, "wildcard.example.org")
     key, csr, _ = files(directory)
@@ -102,7 +120,7 @@ def test_wildcard_uses_safe_directory(env):
 
 
 def test_self_signed_certificate_is_valid_now(env):
-    result = run(env, "create", "-d", "example.org", "--sign", "--validity", "30")
+    result = run(env, "request", "-d", "example.org", "--sign", "--validity", "30")
     assert result.exit_code == 0, result.output
 
     [directory] = run_dirs(env, "example.org")
@@ -117,8 +135,8 @@ def test_self_signed_certificate_is_valid_now(env):
 
 @pytest.mark.usefixtures("stamps")
 def test_each_run_gets_new_directory_and_key(env):
-    run(env, "create", "-d", "example.org")
-    run(env, "create", "-d", "example.org")
+    run(env, "request", "-d", "example.org")
+    run(env, "request", "-d", "example.org")
 
     first, second = run_dirs(env, "example.org")
     assert files(first)[0].read_bytes() != files(second)[0].read_bytes()
@@ -126,11 +144,11 @@ def test_each_run_gets_new_directory_and_key(env):
 
 def test_existing_run_directory_fails(env, monkeypatch):
     monkeypatch.setattr(cli_module, "utc_stamp", lambda: "20260101T000000Z")
-    run(env, "create", "-d", "example.org")
+    run(env, "request", "-d", "example.org")
     key, csr, _ = files(env["out"] / "example.org" / "20260101T000000Z")
     before = key.read_bytes(), csr.read_bytes()
 
-    result = run(env, "create", "-d", "example.org")
+    result = run(env, "request", "-d", "example.org")
     assert result.exit_code == 1
     assert "already exists" in result.output
     assert (key.read_bytes(), csr.read_bytes()) == before
@@ -138,12 +156,12 @@ def test_existing_run_directory_fails(env, monkeypatch):
 
 @pytest.mark.usefixtures("stamps")
 def test_key_option_reuses_key_with_new_settings(env):
-    run(env, "create", "-d", "example.org", "-t", "rsa")
+    run(env, "request", "-d", "example.org", "-t", "rsa")
     [first] = run_dirs(env, "example.org")
     key, _, _ = files(first)
 
     env["settings"].write_text("nameoid:\n  ORGANIZATION_NAME: New Org\n")
-    result = run(env, "create", "-d", "example.org", "--key", str(key), "--sign")
+    result = run(env, "request", "-d", "example.org", "--key", str(key), "--sign")
     assert result.exit_code == 0, result.output
 
     _, second = run_dirs(env, "example.org")
@@ -160,10 +178,10 @@ def test_key_option_reuses_key_with_new_settings(env):
 
 
 def test_key_and_type_conflict(env):
-    run(env, "create", "-d", "example.org")
+    run(env, "request", "-d", "example.org")
     [directory] = run_dirs(env, "example.org")
     key, _, _ = files(directory)
-    result = run(env, "create", "-d", "example.org", "--key", str(key), "-t", "ec")
+    result = run(env, "request", "-d", "example.org", "--key", str(key), "-t", "ec")
     assert result.exit_code == 2
     assert "--type only applies to new keys" in result.output
 
@@ -171,14 +189,14 @@ def test_key_and_type_conflict(env):
 def test_invalid_key_file(env):
     key = env["tmp"] / "bad.pem"
     key.write_text("garbage")
-    result = run(env, "create", "-d", "example.org", "--key", str(key))
+    result = run(env, "request", "-d", "example.org", "--key", str(key))
     assert result.exit_code == 1
     assert "openssl pkey" in result.output
     assert not env["out"].exists()
 
 
 def test_rsa_key(env):
-    result = run(env, "create", "-d", "example.org", "-t", "rsa")
+    result = run(env, "request", "-d", "example.org", "-t", "rsa")
     assert result.exit_code == 0, result.output
     [directory] = run_dirs(env, "example.org")
     _, csr, _ = files(directory)
@@ -187,26 +205,26 @@ def test_rsa_key(env):
 
 def test_common_name_too_long(env):
     domain = "a" * 60 + ".example.org"
-    result = run(env, "create", "-d", domain)
+    result = run(env, "request", "-d", domain)
     assert result.exit_code == 1
     assert "Invalid subject" in result.output
     assert not env["out"].exists()
 
 
 def test_punycode_domain(env):
-    result = run(env, "create", "-d", "xn--80ak6aa92e.xn--p1ai")
+    result = run(env, "request", "-d", "xn--80ak6aa92e.xn--p1ai")
     assert result.exit_code == 0, result.output
 
 
 @pytest.mark.parametrize("domain", ["'example.org'", "localhost", "-a.example.org"])
 def test_invalid_domain_value(env, domain):
-    result = run(env, "create", "-d", domain)
+    result = run(env, "request", "-d", domain)
     assert result.exit_code == 2
     assert "invalid domain" in result.output
 
 
 def test_invalid_domain_is_rejected(env):
-    result = run(env, "create", "-d", "example.org", "-d", "not a domain")
+    result = run(env, "request", "-d", "example.org", "-d", "not a domain")
     assert result.exit_code == 2
     assert "invalid domain" in result.output
     assert not env["out"].exists()
@@ -214,17 +232,34 @@ def test_invalid_domain_is_rejected(env):
 
 def test_unknown_settings_field(env):
     env["settings"].write_text("nameoid:\n  COMMON_NAME: nope\n")
-    result = run(env, "create", "-d", "example.org")
+    result = run(env, "request", "-d", "example.org")
     assert result.exit_code == 1
     assert "Unknown nameoid field" in result.output
 
 
 def test_missing_settings_fails(env):
     env["settings"].unlink()
-    result = run(env, "create", "-d", "example.org")
+    result = run(env, "request", "-d", "example.org")
     assert result.exit_code == 1
     assert "cert-helper init" in result.output
     assert not env["settings"].exists()
+    assert not env["out"].exists()
+
+
+def test_request_without_any_settings_file_fails(env):
+    env["settings"].unlink()
+    result = run_without_settings_option(env, "request", "-d", "example.org")
+    assert result.exit_code == 1
+    assert "cert-helper init" in result.output
+    assert str(env["user_settings"]) in result.output
+    assert not env["out"].exists()
+    assert not env["user_settings"].exists()
+
+
+def test_create_command_is_gone(env):
+    result = run(env, "create", "-d", "example.org")
+    assert result.exit_code == 2
+    assert not env["out"].exists()
 
 
 @pytest.mark.parametrize(
@@ -244,33 +279,123 @@ def test_missing_settings_fails(env):
 )
 def test_invalid_settings(env, content, message):
     env["settings"].write_text(content)
-    result = run(env, "create", "-d", "example.org")
+    result = run(env, "request", "-d", "example.org")
     assert result.exit_code == 1
     assert message in result.output
 
 
-def test_init_refuses_to_overwrite(env):
+def test_init_with_flags_writes_settings_without_prompting(env):
+    env["settings"] = env["tmp"] / "new" / "settings.yaml"
+    result = run(env, "init", "--country", "NL", "--organization", "Foo Bar Ltd.")
+    assert result.exit_code == 0, result.output
+    assert "?" not in result.output
+    assert safe_load(env["settings"].read_text()) == {
+        "nameoid": {"COUNTRY_NAME": "NL", "ORGANIZATION_NAME": "Foo Bar Ltd."}
+    }
+
+    result = run(env, "request", "-d", "example.org")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    subject = load_csr(files(directory)[1]).subject
+    assert subject.rfc4514_string() == "CN=example.org,O=Foo Bar Ltd.,C=NL"
+
+
+def test_init_prompts_and_matches_flags(env):
+    prompted = env["tmp"] / "prompted.yaml"
+    env["settings"] = prompted
+    answers = ["NLD", "NL", "Zuid-Holland", "", "Foo Bär Ltd.", ""]
+    result = run(env, "init", input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "Country" in result.output
+    assert "length must be >= 2 and <= 2" in result.output
+    assert safe_load(prompted.read_text()) == {
+        "nameoid": {
+            "COUNTRY_NAME": "NL",
+            "STATE_OR_PROVINCE_NAME": "Zuid-Holland",
+            "ORGANIZATION_NAME": "Foo Bär Ltd.",
+        }
+    }
+
+    flagged = env["tmp"] / "flagged.yaml"
+    env["settings"] = flagged
+    result = run(
+        env,
+        "init",
+        "--country", "NL",
+        "--state", "Zuid-Holland",
+        "--organization", "Foo Bär Ltd.",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert flagged.read_bytes() == prompted.read_bytes()
+
+
+def test_init_refuses_to_overwrite_before_prompting(env):
     result = run(env, "init")
     assert result.exit_code == 1
+    assert "--force" in result.output
+    assert "Country" not in result.output
     assert env["settings"].read_text() == SETTINGS
 
-    result = run(env, "init", "--force")
-    assert result.exit_code == 0
-    assert env["settings"].read_text() == DEFAULT_SETTINGS
-
-
-def test_init_writes_settings_path(env):
-    target = env["tmp"] / "new" / "settings.yaml"
-    runner = CliRunner()
-    result = runner.invoke(cli, ["--settings", str(target), "init"])
+    result = run(env, "init", "--force", input="BE\n\n\n\n\n")
     assert result.exit_code == 0, result.output
-    assert target.read_text() == DEFAULT_SETTINGS
+    assert safe_load(env["settings"].read_text()) == {"nameoid": {"COUNTRY_NAME": "BE"}}
+
+
+def test_init_invalid_flag_writes_nothing(env):
+    env["settings"] = env["tmp"] / "new.yaml"
+    result = run(env, "init", "--country", "NLD", "--organization", "Foo")
+    assert result.exit_code == 2
+    assert "--country" in result.output
+    assert not env["settings"].exists()
+
+
+def test_init_defaults_to_user_settings(env):
+    result = run_without_settings_option(env, "init", "--organization", "Foo")
+    assert result.exit_code == 0, result.output
+    assert safe_load(env["user_settings"].read_text()) == {
+        "nameoid": {"ORGANIZATION_NAME": "Foo"}
+    }
+    assert env["settings"].read_text() == SETTINGS
+
+
+def test_init_quotes_values_yaml_would_retype(env):
+    env["settings"] = env["tmp"] / "new.yaml"
+    result = run(env, "init", "--country", "NO", "--locality", "123")
+    assert result.exit_code == 0, result.output
+
+    result = run(env, "request", "-d", "example.org")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    subject = load_csr(files(directory)[1]).subject
+    assert subject.rfc4514_string() == "CN=example.org,L=123,C=NO"
+
+
+def test_top_level_help_shows_workflow(env):
+    result = run(env, "--help")
+    assert result.exit_code == 0
+    assert "cert-helper init" in result.output
+    assert "cert-helper request -d example.org" in result.output
+    assert "send the CSR to your CA" in result.output
+
+
+@pytest.mark.parametrize(
+    "command, example",
+    [
+        ("request", "cert-helper request -d example.org -d www.example.org\n"),
+        ("init", 'cert-helper init --country NL --organization "Foo Bar Ltd."\n'),
+    ],
+)
+def test_command_help_has_examples(env, command, example):
+    result = run(env, command, "--help")
+    assert result.exit_code == 0
+    assert "Examples:" in result.output
+    assert example in result.output
 
 
 def test_settings_found_in_working_directory(env):
     runner = CliRunner()
     result = runner.invoke(
-        cli, ["--output-dir", str(env["out"]), "create", "-d", "example.org"]
+        cli, ["--output-dir", str(env["out"]), "request", "-d", "example.org"]
     )
     assert result.exit_code == 0, result.output
 
