@@ -1,18 +1,126 @@
 # Cert Helper
 
-A script to quickly make a private key and certificate signing request (CSR).
+A small CLI to create private keys, certificate signing requests (CSRs) and,
+optionally, self-signed certificates.
 
-Supported key types are RSA and EC (elliptic curve).
+- Key types: EC (P-256, default) and RSA (4096 bit).
+- Wildcard domains are supported (`*.example.org` is stored as `wildcard.example.org`).
+- Every run writes a new directory; existing files are never overwritten.
 
-This script uses the [cryptography], [click], and [PyYAML] libraries.
+Built on [cryptography], [click] and [PyYAML].
 
-## Install and use
+## Install
 
-1. Install `pipenv` with `pip install pipenv`
-1. Run `pipenv install`
-1. Copy [settings.sample.yaml](settings.sample.yaml) to `settings.yaml` and modify to your needs.
-1. Then run `python cert-helper.py` to get started!
+Requires Python 3.11+ and [uv].
+
+```shell
+uv tool install git+https://github.com/Alveel/cert-helper.git
+```
+
+This puts `cert-helper` on your `PATH`. Upgrade later with
+`uv tool upgrade cert-helper`. To install from another mirror, swap in its
+clone URL (`git+ssh://git@host/group/cert-helper.git` works too).
+
+Try it once without installing:
+
+```shell
+uvx --from git+https://github.com/Alveel/cert-helper.git cert-helper --help
+```
+
+### Install from a private index
+
+If the package is published to a private package index, point uv at it:
+
+```shell
+uv tool install cert-helper --default-index https://<your index>/simple
+```
+
+Or set `UV_DEFAULT_INDEX` once (for example in your shell profile) and use
+plain `uv tool install cert-helper`.
+
+## Configure
+
+The subject fields (country, organisation, …) come from a settings file:
+
+```shell
+cert-helper init   # writes ~/.config/cert-helper/settings.yaml (Linux)
+```
+
+Edit it to match your organisation. The file describes each field.
+
+The settings file is looked up in this order:
+
+1. `--settings PATH` or `$CERT_HELPER_SETTINGS`
+2. `./settings.yaml` in the current directory
+3. the per-user file (`cert-helper --help` shows its path on your system)
+
+If none exists, create one with `cert-helper init`.
+
+To share your organisation's settings, keep one `settings.yaml` somewhere
+colleagues can reach and point `CERT_HELPER_SETTINGS` at it, or have everyone
+copy it to their per-user location.
+
+## Use
+
+```shell
+# Key + CSR for one or more domains (first is the common name)
+cert-helper create -d example.org -d www.example.org
+
+# Wildcard, RSA key, plus a self-signed certificate valid for 90 days
+cert-helper create -d '*.example.org' -d example.org -t rsa --sign -v 90
+
+# New CSR (e.g. after changing settings) for an existing key
+cert-helper create -d example.org --key path/to/example.org.key.pem
+
+# Answer questions instead
+cert-helper interactive
+```
+
+Global options (`-o`, `--settings`, `--debug`) go before the command:
+`cert-helper -o DIR create …`.
+
+The CSR (and certificate) are printed to stdout. Each run writes to a new
+directory under `./out/` (change with `-o DIR` or `$CERT_HELPER_OUTPUT`),
+named after the UTC time:
+
+```text
+out/example.org/20261130T142501Z/
+├── example.org.key.pem   # private key (mode 0600), not written with --key
+├── example.org.csr.pem   # send this to your CA
+└── example.org.crt.pem   # only with --sign
+```
+
+`--key` accepts an unencrypted PEM key. Convert other keys with
+`openssl pkey -in KEY -out key.pem`.
+
+Set `CERT_HELPER_DEBUG=1` or pass `--debug` for verbose logging.
+
+## Non-goals
+
+- Storing, backing up or rotating keys. Move keys to their destination and
+  delete the local copy.
+- Keeping track of issued or deployed certificates.
+- Encrypted or DER private keys as `--key` input.
+- A `latest` link to the newest run.
+- Cleaning up old runs.
+
+## Development
+
+```shell
+uv sync                     # creates .venv with dev tools
+uv run pytest               # tests
+uv run ruff check .         # lint
+uv run ruff format .        # format
+uv run pre-commit install   # run ruff on every commit
+uv run cert-helper --help   # run from the checkout
+```
+
+GitHub Actions runs lint and tests on Python 3.11–3.14. GitLab CI runs lint,
+tests (on the image's Python) and build, and publishes `v*` tags to a private
+index; it is configured entirely through CI/CD variables, listed at the top of
+`.gitlab-ci.yml`.
 
 [cryptography]: https://cryptography.io/
 [click]: https://click.palletsprojects.com/
 [PyYAML]: https://pyyaml.org/
+[uv]: https://docs.astral.sh/uv/

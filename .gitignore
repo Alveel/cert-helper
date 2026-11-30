@@ -1,11 +1,20 @@
-.idea
-.pdm-python
-.python-version
-__pycache_
+# Generated keys, CSRs and certificates, and local settings
 out/
-src/
-venv/
-Lib/
-Scripts/
-pyvenv.cfg
 settings.yaml
+
+# Python / uv
+__pycache__/
+.python-version
+.venv/
+.uv-cache/
+.ci-uv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Editors
+.idea/
+.vscode/
+.scratch/
+

@@ -1,0 +1,495 @@
+"""
+Create private keys, certificate signing requests (CSR) and self-signed
+certificates from the command line.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import click
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.x509.oid import NameOID
+from yaml import YAMLError, safe_load
+
+APP_NAME = "cert-helper"
+SETTINGS_ENV = "CERT_HELPER_SETTINGS"
+OUTPUT_ENV = "CERT_HELPER_OUTPUT"
+DEBUG_ENV = "CERT_HELPER_DEBUG"
+SETTINGS_FILE_NAME = "settings.yaml"
+KEY_TYPES = ("ec", "rsa")
+DEFAULT_KEY_TYPE = "ec"
+DEFAULT_VALIDITY = 365
+RSA_KEY_SIZE = 4096
+
+PrivateKey = ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey
+Nameoid = dict[str, str | None]
+
+logger = logging.getLogger("cert_helper")
+
+# Settings keys under `nameoid`, in the order they appear in the subject.
+NAMEOID_FIELDS = {
+    "COUNTRY_NAME": NameOID.COUNTRY_NAME,
+    "STATE_OR_PROVINCE_NAME": NameOID.STATE_OR_PROVINCE_NAME,
+    "LOCALITY_NAME": NameOID.LOCALITY_NAME,
+    "ORGANIZATION_NAME": NameOID.ORGANIZATION_NAME,
+    "ORGANIZATIONAL_UNIT": NameOID.ORGANIZATIONAL_UNIT_NAME,
+}
+
+DEFAULT_SETTINGS = """\
+# cert-helper settings
+#
+# Subject fields used for every CSR and self-signed certificate.
+# The common name (CN) is always the first domain you pass.
+# Every field is optional: remove or empty a line to leave it out.
+nameoid:
+  COUNTRY_NAME: NL
+  STATE_OR_PROVINCE_NAME: Noord-Holland
+  LOCALITY_NAME: Amsterdam
+  ORGANIZATION_NAME: Foo Bar Ltd.
+  # Public CAs no longer accept OU; only set it for internal/private CAs.
+  # ORGANIZATIONAL_UNIT: Department of Redundancy Department
+"""
+
+# One DNS label: alphanumerics and hyphens, not starting or ending with a hyphen.
+_LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
+# Top-level domain: letters, or an IDN in punycode (xn--...).
+_TLD = r"([a-z]{2,63}|xn--[a-z0-9-]{1,59})"
+DOMAIN_REGEX = re.compile(rf"^(\*\.)?({_LABEL}\.)+{_TLD}$")
+
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+
+
+def user_settings_path() -> Path:
+    """Per-user settings location, e.g. ~/.config/cert-helper/settings.yaml."""
+    return Path(click.get_app_dir(APP_NAME)) / SETTINGS_FILE_NAME
+
+
+def find_settings(explicit: Path | None = None) -> Path | None:
+    """Return the settings file to use, in the order shown in ``--help``."""
+    if explicit is not None:
+        return explicit
+    for candidate in (Path(SETTINGS_FILE_NAME), user_settings_path()):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def write_default_settings(path: Path, force: bool = False) -> None:
+    """Write a settings file with example defaults."""
+    if path.exists() and not force:
+        raise click.ClickException(
+            f"Settings file {path} already exists. Use --force to overwrite it."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(DEFAULT_SETTINGS, encoding="utf-8")
+
+
+def load_settings(explicit: Path | None = None) -> Nameoid:
+    """Load and validate the ``nameoid`` mapping from the settings file."""
+    path = find_settings(explicit)
+    if path is None or not path.is_file():
+        raise click.ClickException(
+            f"No settings file at {path or user_settings_path()}. "
+            f"Create one with '{APP_NAME} init'."
+        )
+
+    logger.debug("Loading settings from %s", path)
+    try:
+        data = safe_load(path.read_text(encoding="utf-8"))
+    except YAMLError as err:
+        raise click.ClickException(f"Cannot parse {path}: {err}") from err
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise click.ClickException(f"{path} must be a mapping.")
+    unknown = sorted(map(str, set(data) - {"nameoid"}))
+    if unknown:
+        raise click.ClickException(
+            f"Unknown setting(s) in {path}: {', '.join(unknown)}. Allowed: nameoid."
+        )
+
+    nameoid = data.get("nameoid")
+    if nameoid is None:
+        nameoid = {}
+    if not isinstance(nameoid, dict):
+        raise click.ClickException(f"'nameoid' in {path} must be a mapping.")
+    unknown = sorted(map(str, set(nameoid) - set(NAMEOID_FIELDS)))
+    if unknown:
+        raise click.ClickException(
+            f"Unknown nameoid field(s) in {path}: {', '.join(unknown)}. "
+            f"Allowed: {', '.join(NAMEOID_FIELDS)}."
+        )
+    not_text = sorted(k for k, v in nameoid.items() if not isinstance(v, str | None))
+    if not_text:
+        raise click.ClickException(
+            f"nameoid field(s) in {path} must be text: {', '.join(not_text)}. "
+            'Quote the value, e.g. COUNTRY_NAME: "NO".'
+        )
+    return nameoid
+
+
+# --------------------------------------------------------------------------- #
+# Names and paths
+# --------------------------------------------------------------------------- #
+
+
+def normalise_domain(name: str) -> str:
+    """Strip whitespace and lowercase a domain name."""
+    return name.strip().lower()
+
+
+def validate_dnsname(name: str) -> bool:
+    """Return whether ``name`` is a valid (optionally wildcard) DNS name."""
+    return len(name) <= 253 and DOMAIN_REGEX.match(name) is not None
+
+
+def unique(names: list[str]) -> list[str]:
+    """Drop repeated names, keeping the first occurrence."""
+    return list(dict.fromkeys(names))
+
+
+def build_subject(nameoid: Nameoid, common_name: str) -> x509.Name:
+    """Build the x509 subject from the settings and the common name."""
+    try:
+        attributes = [
+            x509.NameAttribute(oid, nameoid[field])
+            for field, oid in NAMEOID_FIELDS.items()
+            if nameoid.get(field)
+        ]
+        attributes.append(x509.NameAttribute(NameOID.COMMON_NAME, common_name))
+    except ValueError as err:
+        raise click.ClickException(f"Invalid subject: {err}") from err
+    return x509.Name(attributes)
+
+
+def safe_name(common_name: str) -> str:
+    """File and directory name for a domain; '*' becomes 'wildcard'."""
+    return common_name.replace("*", "wildcard")
+
+
+def utc_stamp() -> str:
+    """Current UTC time as a sortable, filename-safe stamp."""
+    return datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def make_run_directory(output_dir: Path, name: str) -> Path:
+    """Create and return ``output_dir/<name>/<UTC stamp>``."""
+    path = output_dir / name / utc_stamp()
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError as err:
+        raise click.ClickException(f"{path} already exists. Try again.") from err
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Keys, CSRs and certificates
+# --------------------------------------------------------------------------- #
+
+
+def generate_key(key_type: str) -> PrivateKey:
+    """Generate a new private key of the given type."""
+    if key_type == "ec":
+        return ec.generate_private_key(ec.SECP256R1())
+    if key_type == "rsa":
+        return rsa.generate_private_key(public_exponent=65537, key_size=RSA_KEY_SIZE)
+    raise ValueError(f"Unknown key type {key_type!r}")
+
+
+def load_key(path: Path) -> PrivateKey:
+    """Load an unencrypted PEM EC or RSA private key."""
+    try:
+        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    except (OSError, ValueError, TypeError) as err:
+        raise click.ClickException(
+            f"Cannot load {path} as an unencrypted PEM private key ({err}). "
+            f"Convert it with: openssl pkey -in {path} -out key.pem"
+        ) from err
+    if not isinstance(key, PrivateKey):
+        raise click.ClickException(f"{path} is not an EC or RSA private key.")
+    logger.info("Using key %s", path)
+    return key
+
+
+def _write_new(path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Write a file that must not exist yet, created with ``mode``."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
+    logger.info("Saved %s", path)
+
+
+def _san(domains: list[str]) -> x509.SubjectAlternativeName:
+    return x509.SubjectAlternativeName([x509.DNSName(d) for d in domains])
+
+
+def build_csr(
+    key: PrivateKey, subject: x509.Name, domains: list[str]
+) -> x509.CertificateSigningRequest:
+    return (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(subject)
+        .add_extension(_san(domains), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+
+def build_certificate(
+    key: PrivateKey, subject: x509.Name, domains: list[str], validity: int
+) -> x509.Certificate:
+    now = datetime.datetime.now(datetime.UTC)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=validity))
+        .add_extension(_san(domains), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+
+
+def issue(
+    *,
+    output_dir: Path,
+    nameoid: Nameoid,
+    domains: list[str],
+    key: PrivateKey,
+    new_key: bool,
+    validity: int | None,
+) -> None:
+    """Write a CSR to a new run directory, plus the key if ``new_key``.
+
+    With ``validity`` (days), also write a self-signed certificate. The CSR and
+    certificate are also printed.
+    """
+    subject = build_subject(nameoid, domains[0])
+    name = safe_name(domains[0])
+    directory = make_run_directory(output_dir, name)
+
+    if new_key:
+        key_pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        _write_new(directory / f"{name}.key.pem", key_pem, mode=0o600)
+
+    csr_pem = build_csr(key, subject, domains).public_bytes(serialization.Encoding.PEM)
+    _write_new(directory / f"{name}.csr.pem", csr_pem)
+    click.echo(csr_pem.decode(), nl=False)
+
+    if validity is not None:
+        cert = build_certificate(key, subject, domains, validity)
+        crt_pem = cert.public_bytes(serialization.Encoding.PEM)
+        _write_new(directory / f"{name}.crt.pem", crt_pem)
+        click.echo(crt_pem.decode(), nl=False)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class AppContext:
+    settings_path: Path | None
+    output_dir: Path
+
+
+def configure_logging(debug: bool) -> None:
+    logging.basicConfig(format="%(message)s", force=True)
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
+
+
+def _domains_or_fail(values: tuple[str, ...]) -> list[str]:
+    invalid = [v for v in values if not validate_dnsname(normalise_domain(v))]
+    if invalid:
+        raise click.BadParameter(
+            f"invalid domain name(s): {', '.join(invalid)}", param_hint="'--domain'"
+        )
+    return unique([normalise_domain(v) for v in values])
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    envvar=SETTINGS_ENV,
+    help=(
+        f"Settings file. [env: {SETTINGS_ENV}; default: ./{SETTINGS_FILE_NAME}, "
+        f"then {user_settings_path()}]"
+    ),
+)
+@click.option(
+    "--output-dir",
+    "-o",
+    type=click.Path(file_okay=False, path_type=Path),
+    envvar=OUTPUT_ENV,
+    default=Path("out"),
+    show_default=True,
+    help=f"Directory to write keys, CSRs and certificates to. [env: {OUTPUT_ENV}]",
+)
+@click.option(
+    "--debug",
+    is_flag=True,
+    envvar=DEBUG_ENV,
+    help=f"Verbose logging. [env: {DEBUG_ENV}]",
+)
+@click.version_option(package_name=APP_NAME)
+@click.pass_context
+def cli(ctx: click.Context, settings_path: Path | None, output_dir: Path, debug: bool):
+    """Create private keys, CSRs and self-signed certificates."""
+    configure_logging(debug)
+    ctx.obj = AppContext(settings_path=settings_path, output_dir=output_dir)
+
+
+@cli.command()
+@click.option("--force", is_flag=True, help="Overwrite an existing settings file.")
+@click.pass_obj
+def init(app: AppContext, force: bool):
+    """Write a settings file with example defaults (to --settings if given)."""
+    target = app.settings_path or user_settings_path()
+    write_default_settings(target, force=force)
+    click.echo(f"Created {target}. Edit it to match your organisation.", err=True)
+
+
+@cli.command()
+@click.option(
+    "--domain",
+    "-d",
+    multiple=True,
+    required=True,
+    help="Domain to include. Repeat for more; the first is the common name.",
+)
+@click.option(
+    "--key",
+    "-k",
+    "key_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Use this unencrypted PEM private key instead of creating a new one.",
+)
+@click.option(
+    "--type",
+    "-t",
+    "key_type",
+    type=click.Choice(KEY_TYPES),
+    help=f"Type of new private key.  [default: {DEFAULT_KEY_TYPE}]",
+)
+@click.option(
+    "--sign", "-s", is_flag=True, help="Also create a self-signed certificate."
+)
+@click.option(
+    "--validity",
+    "-v",
+    type=click.IntRange(min=1),
+    default=DEFAULT_VALIDITY,
+    show_default=True,
+    help="Self-signed certificate validity, in days.",
+)
+@click.pass_obj
+def create(
+    app: AppContext,
+    domain: tuple[str, ...],
+    key_path: Path | None,
+    key_type: str | None,
+    sign: bool,
+    validity: int,
+):
+    """Create a key and CSR (and optionally a self-signed certificate).
+
+    Each run writes to a new directory OUTPUT_DIR/<domain>/<UTC time>/.
+    """
+    if key_path and key_type:
+        raise click.UsageError("--type only applies to new keys, not --key.")
+    domains = _domains_or_fail(domain)
+    nameoid = load_settings(app.settings_path)
+    key = load_key(key_path) if key_path else generate_key(key_type or DEFAULT_KEY_TYPE)
+    issue(
+        output_dir=app.output_dir,
+        nameoid=nameoid,
+        domains=domains,
+        key=key,
+        new_key=key_path is None,
+        validity=validity if sign else None,
+    )
+
+
+def _prompt_domain(text: str, required: bool) -> str:
+    """Ask for a domain until it is valid; empty is allowed unless ``required``."""
+    default = None if required else ""
+    while True:
+        value = normalise_domain(
+            click.prompt(text, type=str, default=default, show_default=False, err=True)
+        )
+        if (not value and not required) or validate_dnsname(value):
+            return value
+        click.echo(f"{value} is not a valid domain name.", err=True)
+
+
+def _prompt_key() -> PrivateKey | None:
+    while path := click.prompt(
+        "Existing key file (empty for a new key)",
+        default="",
+        show_default=False,
+        err=True,
+    ):
+        try:
+            return load_key(Path(path))
+        except click.ClickException as err:
+            click.echo(err.format_message(), err=True)
+    return None
+
+
+@cli.command()
+@click.pass_obj
+def interactive(app: AppContext):
+    """Create a key and CSR by answering questions."""
+    nameoid = load_settings(app.settings_path)
+
+    domains = [_prompt_domain("Primary domain (common name)", required=True)]
+    while extra := _prompt_domain("Additional domain (empty to finish)", False):
+        domains.append(extra)
+
+    key = _prompt_key()
+    new_key = key is None
+    if new_key:
+        key_type = click.prompt(
+            "Key type",
+            type=click.Choice(KEY_TYPES),
+            default=DEFAULT_KEY_TYPE,
+            err=True,
+        )
+        key = generate_key(key_type)
+    validity = None
+    if click.confirm("Also create a self-signed certificate?", default=False, err=True):
+        validity = click.prompt(
+            "Validity in days",
+            type=click.IntRange(min=1),
+            default=DEFAULT_VALIDITY,
+            err=True,
+        )
+
+    issue(
+        output_dir=app.output_dir,
+        nameoid=nameoid,
+        domains=unique(domains),
+        key=key,
+        new_key=new_key,
+        validity=validity,
+    )
