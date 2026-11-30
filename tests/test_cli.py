@@ -673,7 +673,7 @@ def test_interactive_existing_key(env):
 
 
 # --------------------------------------------------------------------------- #
-# finish: a throwaway root -> intermediate 1 -> intermediate 2 -> leaf CA
+# finish: a throwaway CA, root -> intermediate 1 -> intermediate 2, issues the leaf
 # --------------------------------------------------------------------------- #
 
 
@@ -725,7 +725,7 @@ class CA:
         [directory] = run_dirs(env, "example.org")
         self.request_dir = directory
         self.key_path = directory / "example.org.key.pem"
-        key = serialization.load_pem_private_key(
+        self.key = serialization.load_pem_private_key(
             self.key_path.read_bytes(), password=None
         )
         self.root_key, self.int1_key, self.int2_key = new_key(), new_key(), new_key()
@@ -746,7 +746,7 @@ class CA:
             self.int1_key,
             ca=True,
         )
-        self.leaf = self.issue("example.org", key.public_key())
+        self.leaf = self.issue("example.org", self.key.public_key())
 
     def issue(self, cn, public_key, sans=("example.org", "www.example.org")):
         return make_cert(cn, public_key, "Test Int 2", self.int2_key, sans=sans)
@@ -757,7 +757,7 @@ def ca(env, stamps):
     return CA(env)
 
 
-def finish(env, ca, *args):
+def run_finish(env, ca, *args):
     return run(env, "finish", "--key", str(ca.key_path), *args)
 
 
@@ -774,7 +774,7 @@ def certs_in(path):
 def test_finish_single_pem_with_leaf_and_chain(env, ca):
     key_bytes = ca.key_path.read_bytes()
     cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1, ca.root)
-    result = finish(env, ca, "--cert", str(cert))
+    result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 0, result.output
     assert "Test Root" in result.output  # note about the left-out root
 
@@ -812,7 +812,7 @@ def test_finish_orders_chain_from_any_input(env, ca, layout):
     else:
         args = ["--cert", write_pem(env, "chain.pem", ca.int2, ca.int1)]
         args += ["--chain", write_pem(env, "leaf.pem", ca.leaf)]
-    result = finish(env, ca, *map(str, args), "--format", "fullchain")
+    result = run_finish(env, ca, *map(str, args), "--format", "fullchain")
     assert result.exit_code == 0, result.output
 
     directory = finish_dir(env, ca)
@@ -827,7 +827,7 @@ def test_finish_orders_chain_from_any_input(env, ca, layout):
 def test_finish_combined_and_p12_include_key_and_chain(env, ca, monkeypatch):
     monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", PASSWORD)
     cert = write_pem(env, "issued.pem", ca.leaf, ca.int1, ca.int2)
-    result = finish(env, ca, "--cert", str(cert), "--format", "combined,p12")
+    result = run_finish(env, ca, "--cert", str(cert), "--format", "combined,p12")
     assert result.exit_code == 0, result.output
 
     directory = finish_dir(env, ca)
@@ -847,7 +847,7 @@ def test_finish_combined_and_p12_include_key_and_chain(env, ca, monkeypatch):
 def test_finish_p12_without_password_writes_nothing(env, ca):
     before = snapshot(env)
     cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
-    result = finish(env, ca, "--cert", str(cert), "--format", "p12")
+    result = run_finish(env, ca, "--cert", str(cert), "--format", "p12")
     assert result.exit_code != 0
     assert "CERT_HELPER_P12_PASSWORD" in result.output
     assert snapshot(env) == before
@@ -857,7 +857,7 @@ def test_finish_certificate_not_matching_key_writes_nothing(env, ca):
     before = snapshot(env)
     other = ca.issue("example.org", new_key().public_key())
     cert = write_pem(env, "issued.pem", other, ca.int2, ca.int1)
-    result = finish(env, ca, "--cert", str(cert))
+    result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 1
     assert "No certificate matches the private key" in result.output
     assert snapshot(env) == before
@@ -871,7 +871,7 @@ def test_finish_unrelated_certificate_is_an_error(env, ca):
     )
     cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
     extra = write_pem(env, "extra.pem", stranger)
-    result = finish(env, ca, "--cert", str(cert), "--chain", str(extra))
+    result = run_finish(env, ca, "--cert", str(cert), "--chain", str(extra))
     assert result.exit_code == 1
     assert "Not part of the certificate's chain: CN=Stranger CA" in result.output
     assert snapshot(env) == before
@@ -879,7 +879,7 @@ def test_finish_unrelated_certificate_is_an_error(env, ca):
 
 def test_finish_root_without_its_intermediates_is_an_error(env, ca):
     cert = write_pem(env, "issued.pem", ca.leaf, ca.root)
-    result = finish(env, ca, "--cert", str(cert))
+    result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 1
     assert "CN=Test Root" in result.output
 
@@ -900,15 +900,14 @@ def test_finish_accepts_self_signed_certificate(env, stamps):
 def test_finish_each_run_gets_new_directory(env, ca):
     cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
     for _ in range(2):
-        assert finish(env, ca, "--cert", str(cert)).exit_code == 0
+        assert run_finish(env, ca, "--cert", str(cert)).exit_code == 0
     assert len(run_dirs(env, "example.org")) == 3
 
 
 def test_finish_names_directory_after_dns_name_without_common_name(env, ca):
-    key = serialization.load_pem_private_key(ca.key_path.read_bytes(), password=None)
-    leaf = ca.issue("", key.public_key(), sans=["*.example.org", "example.org"])
+    leaf = ca.issue("", ca.key.public_key(), sans=["*.example.org", "example.org"])
     cert = write_pem(env, "issued.pem", leaf, ca.int2, ca.int1)
-    result = finish(env, ca, "--cert", str(cert), "--format", "fullchain")
+    result = run_finish(env, ca, "--cert", str(cert), "--format", "fullchain")
     assert result.exit_code == 0, result.output
     [directory] = run_dirs(env, "wildcard.example.org")
     assert names(directory) == ["wildcard.example.org.fullchain.pem"]
@@ -916,10 +915,9 @@ def test_finish_names_directory_after_dns_name_without_common_name(env, ca):
 
 def test_finish_refuses_common_name_that_is_not_a_domain(env, ca):
     before = snapshot(env)
-    key = serialization.load_pem_private_key(ca.key_path.read_bytes(), password=None)
-    leaf = ca.issue("../../evil", key.public_key())
+    leaf = ca.issue("../../evil", ca.key.public_key())
     cert = write_pem(env, "issued.pem", leaf, ca.int2, ca.int1)
-    result = finish(env, ca, "--cert", str(cert))
+    result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 1
     assert "not a valid domain name" in result.output
     assert snapshot(env) == before
@@ -929,6 +927,6 @@ def test_finish_refuses_common_name_that_is_not_a_domain(env, ca):
 def test_finish_rejects_non_pem_certificate(env, ca, content):
     cert = env["tmp"] / "issued.pem"
     cert.write_bytes(content)
-    result = finish(env, ca, "--cert", str(cert))
+    result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 1
     assert "as PEM certificate(s)" in result.output

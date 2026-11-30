@@ -19,7 +19,7 @@ class ChainError(Exception):
 class Chain(NamedTuple):
     leaf: x509.Certificate
     intermediates: list[x509.Certificate]  # leaf's issuer first
-    roots: list[x509.Certificate]  # self-signed roots that were left out
+    root: x509.Certificate | None  # self-signed root that was left out
 
 
 def describe(cert: x509.Certificate) -> str:
@@ -48,12 +48,12 @@ def build_chain(public_key: PublicKey, certs: Iterable[x509.Certificate]) -> Cha
     remaining.remove(leaf)
 
     intermediates: list[x509.Certificate] = []
-    roots: list[x509.Certificate] = []
+    root = None
     current = leaf
     while issuer := next((c for c in remaining if issued_by(current, c)), None):
         remaining.remove(issuer)
         if issued_by(issuer, issuer):
-            roots.append(issuer)
+            root = issuer
             break
         intermediates.append(issuer)
         current = issuer
@@ -63,4 +63,4 @@ def build_chain(public_key: PublicKey, certs: Iterable[x509.Certificate]) -> Cha
             "Not part of the certificate's chain: "
             + "; ".join(describe(c) for c in remaining)
         )
-    return Chain(leaf, intermediates, roots)
+    return Chain(leaf, intermediates, root)

@@ -674,10 +674,11 @@ def finish(
     The certificate is the one in --cert or --chain that matches --key; the
     others must form its chain, in any order. A self-signed root is left out.
     Each run writes to a new directory OUTPUT_DIR/<domain>/<UTC time>/, named
-    after the certificate's common name. The key is not copied there. Formats:
+    after the certificate's common name (or first DNS name if it has none).
+    The key is not copied there. Formats:
 
     \b
-      pem        <name>.crt.pem + <name>.chain.pem
+      pem        <name>.crt.pem (+ <name>.chain.pem if there is a chain)
       fullchain  <name>.fullchain.pem: certificate, then chain
       combined   <name>.combined.pem: key, certificate, chain; mode 0600
       p12        <name>.p12: key, certificate, chain; AES-encrypted, mode 0600
@@ -697,8 +698,8 @@ def finish(
         chain = build_chain(key.public_key(), certs)
     except ChainError as err:
         raise click.ClickException(str(err)) from err
-    for root in chain.roots:
-        logger.info("Leaving out root certificate %s", describe(root))
+    if chain.root is not None:
+        logger.info("Leaving out root certificate %s", describe(chain.root))
     domain = certificate_domain(chain.leaf)
     name = safe_name(domain)
     directory = make_run_directory(app.output_dir, name)
