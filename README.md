@@ -82,6 +82,9 @@ cert-helper request -d '*.example.org' -d example.org -t rsa --sign -v 90
 # Self-signed certificate as separate files and as one key+certificate file
 cert-helper request -d example.org --sign --format pem,combined
 
+# Self-signed certificate as password-protected PKCS#12
+CERT_HELPER_P12_PASSWORD=… cert-helper request -d example.org --sign --format p12
+
 # New CSR (e.g. after changing settings) for an existing key
 cert-helper request -d example.org --key path/to/example.org.key.pem
 
@@ -107,11 +110,22 @@ out/example.org/20261130T142501Z/
 With `--sign`, `--format` (repeatable or comma-separated, default
 `pem,fullchain`) picks the certificate files:
 
-| Format      | File                                              |
-|-------------|---------------------------------------------------|
-| `pem`       | `.crt.pem`, plus `.chain.pem` if there is a chain |
-| `fullchain` | `.fullchain.pem`: certificate, then chain         |
-| `combined`  | `.combined.pem`: key, certificate, chain (0600)   |
+| Format      | File                                                |
+|-------------|-----------------------------------------------------|
+| `pem`       | `.crt.pem`, plus `.chain.pem` if there is a chain   |
+| `fullchain` | `.fullchain.pem`: certificate, then chain           |
+| `combined`  | `.combined.pem`: key, certificate, chain (0600)     |
+| `p12`       | `.p12`: PKCS#12 with key, certificate, chain (0600) |
+
+`p12` needs a password from `$CERT_HELPER_P12_PASSWORD` or
+`--password-file PATH` (a trailing newline is ignored; the file wins). It
+is never a plain argument. The file is AES-encrypted, which very old
+systems such as Windows Server 2016 cannot read. The friendly name is the
+first domain. To get a Java keystore (JKS):
+
+```shell
+keytool -importkeystore -srckeystore example.org.p12 -srcstoretype PKCS12 -destkeystore example.org.jks -deststoretype JKS
+```
 
 `--key` accepts an unencrypted PEM key. Convert other keys with
 `openssl pkey -in KEY -out key.pem`.

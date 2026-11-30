@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ APP_NAME = "cert-helper"
 SETTINGS_ENV = "CERT_HELPER_SETTINGS"
 OUTPUT_ENV = "CERT_HELPER_OUTPUT"
 DEBUG_ENV = "CERT_HELPER_DEBUG"
+P12_PASSWORD_ENV = "CERT_HELPER_P12_PASSWORD"
 SETTINGS_FILE_NAME = "settings.yaml"
 KEY_TYPES = ("ec", "rsa")
 DEFAULT_KEY_TYPE = "ec"
@@ -283,6 +285,7 @@ def issue(
     new_key: bool,
     validity: int | None,
     formats: tuple[str, ...] = DEFAULT_FORMATS,
+    p12_password: bytes | None = None,
 ) -> None:
     """Write a CSR to a new run directory, plus the key if ``new_key``.
 
@@ -302,7 +305,15 @@ def issue(
 
     if validity is not None:
         cert = build_certificate(key, subject, domains, validity)
-        write_formats(directory, name, formats, key, cert)
+        write_formats(
+            directory,
+            name,
+            formats,
+            key,
+            cert,
+            friendly_name=domains[0],
+            password=p12_password,
+        )
         click.echo(cert.public_bytes(serialization.Encoding.PEM).decode(), nl=False)
 
 
@@ -343,6 +354,26 @@ def _formats_or_fail(ctx, param, values: tuple[str, ...]) -> tuple[str, ...]:
             param,
         )
     return tuple(formats)
+
+
+def _p12_password_or_fail(password_file: Path | None) -> bytes:
+    """The p12 password from ``password_file``, else from the environment.
+
+    One trailing newline (LF or CRLF) in the file is ignored. Missing or
+    empty is an error.
+    """
+    if password_file is not None:
+        password = password_file.read_bytes()
+        if password.endswith(b"\n"):
+            password = password[:-1].removesuffix(b"\r")
+    else:
+        password = os.environ.get(P12_PASSWORD_ENV, "").encode()
+    if not password:
+        raise click.UsageError(
+            "Format p12 needs a non-empty password. "
+            f"Set {P12_PASSWORD_ENV} or pass --password-file PATH."
+        )
+    return password
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -500,6 +531,12 @@ def init(app: AppContext, force: bool, **fields: str | None):
     help="Certificate output format(s), repeatable or comma-separated; "
     "ignored without --sign.",
 )
+@click.option(
+    "--password-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=f"File with the p12 password; overrides {P12_PASSWORD_ENV}. "
+    "Ignored without --sign.",
+)
 @click.pass_obj
 def request(
     app: AppContext,
@@ -509,6 +546,7 @@ def request(
     sign: bool,
     validity: int,
     formats: tuple[str, ...],
+    password_file: Path | None,
 ):
     """Create a private key and CSR to send to your CA.
 
@@ -520,6 +558,9 @@ def request(
       pem        <name>.crt.pem (+ <name>.chain.pem if there is a chain)
       fullchain  <name>.fullchain.pem: certificate, then chain
       combined   <name>.combined.pem: key, certificate, chain; mode 0600
+      p12        <name>.p12: key, certificate, chain; AES-encrypted, mode 0600
+
+    p12 needs a password from $CERT_HELPER_P12_PASSWORD or --password-file.
 
     \b
     Examples:
@@ -527,10 +568,14 @@ def request(
       cert-helper request -d '*.example.org' -d example.org -t rsa
       cert-helper request -d example.org --sign -v 90
       cert-helper request -d example.org --sign --format pem,combined
+      cert-helper request -d example.org --sign --format p12 --password-file pw.txt
       cert-helper request -d example.org --key path/to/example.org.key.pem
     """
     if key_path and key_type:
         raise click.UsageError("--type only applies to new keys, not --key.")
+    password = (
+        _p12_password_or_fail(password_file) if sign and "p12" in formats else None
+    )
     domains = _domains_or_fail(domain)
     nameoid = load_settings(app.settings_path)
     key = load_key(key_path) if key_path else generate_key(key_type or DEFAULT_KEY_TYPE)
@@ -542,6 +587,7 @@ def request(
         new_key=key_path is None,
         validity=validity if sign else None,
         formats=formats,
+        p12_password=password,
     )
 
 
