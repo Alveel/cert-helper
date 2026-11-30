@@ -10,10 +10,11 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
 
 PrivateKey = ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey
 
-FORMATS = ("pem", "fullchain", "combined")
+FORMATS = ("pem", "fullchain", "combined", "p12")
 DEFAULT_FORMATS = ("pem", "fullchain")
 
 logger = logging.getLogger(__name__)
@@ -42,13 +43,20 @@ def write_formats(
     key: PrivateKey,
     cert: x509.Certificate,
     chain: Sequence[x509.Certificate] = (),
+    *,
+    friendly_name: str = "",
+    password: bytes | None = None,
 ) -> None:
-    """Write ``cert`` (and ``chain``, leaf first) as ``directory/<name>.<format>.pem``.
+    """Write ``cert`` (and ``chain``, leaf first) to ``directory/<name>.*``.
 
     - pem: ``.crt.pem``, plus ``.chain.pem`` if there is a chain
     - fullchain: ``.fullchain.pem``, the certificate then the chain
     - combined: ``.combined.pem``, key, certificate and chain; mode 0600
+    - p12: ``.p12``, key, certificate and chain, encrypted with ``password``
+      (AES) and labelled ``friendly_name``; mode 0600
     """
+    if "p12" in formats and not password:
+        raise ValueError("p12 needs a non-empty password")
     crt = cert.public_bytes(serialization.Encoding.PEM)
     chain_pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in chain)
     if "pem" in formats:
@@ -61,5 +69,18 @@ def write_formats(
         write_new(
             directory / f"{name}.combined.pem",
             key_pem(key) + crt + chain_pem,
+            mode=0o600,
+        )
+    if "p12" in formats:
+        assert password  # checked above
+        write_new(
+            directory / f"{name}.p12",
+            pkcs12.serialize_key_and_certificates(
+                friendly_name.encode() or None,
+                key,
+                cert,
+                list(chain) or None,
+                serialization.BestAvailableEncryption(password),
+            ),
             mode=0o600,
         )

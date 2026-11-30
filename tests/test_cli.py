@@ -8,6 +8,7 @@ from click.testing import CliRunner
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
 from yaml import safe_load
 
@@ -25,7 +26,12 @@ nameoid:
 def env(tmp_path, monkeypatch):
     """Isolated working dir with a settings file and output dir."""
     monkeypatch.chdir(tmp_path)
-    for var in ("CERT_HELPER_SETTINGS", "CERT_HELPER_OUTPUT", "CERT_HELPER_DEBUG"):
+    for var in (
+        "CERT_HELPER_SETTINGS",
+        "CERT_HELPER_OUTPUT",
+        "CERT_HELPER_DEBUG",
+        "CERT_HELPER_P12_PASSWORD",
+    ):
         monkeypatch.delenv(var, raising=False)
     user_settings = tmp_path / "user" / "settings.yaml"
     monkeypatch.setattr(cli_module, "user_settings_path", lambda: user_settings)
@@ -206,12 +212,92 @@ def test_all_formats(env, format_args):
     assert env["settings"].read_text() == SETTINGS
 
 
-@pytest.mark.parametrize("value", ["pem,p12", "der", ""])
+@pytest.mark.parametrize("value", ["pem,jks", "der", ""])
 def test_unknown_format_is_usage_error(env, value):
     result = run(env, "request", "-d", "example.org", "--sign", "--format", value)
     assert result.exit_code == 2
-    assert "pem, fullchain, combined" in result.output
+    assert "pem, fullchain, combined, p12" in result.output
     assert not env["out"].exists()
+
+
+PASSWORD = "correct horse battery staple "
+
+
+def load_p12(directory, password):
+    path = directory / f"{directory.parent.name}.p12"
+    return pkcs12.load_pkcs12(path.read_bytes(), password.encode())
+
+
+def test_p12_format_with_password_from_env(env, monkeypatch):
+    monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", PASSWORD)
+    result = run(env, "request", "-d", "example.org", "--sign", "--format", "p12")
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == [
+        "example.org.csr.pem",
+        "example.org.key.pem",
+        "example.org.p12",
+    ]
+    p12_path = directory / "example.org.p12"
+    assert stat.S_IMODE(p12_path.stat().st_mode) == 0o600
+
+    p12 = load_p12(directory, PASSWORD)
+    stored = serialization.load_pem_private_key(
+        (directory / "example.org.key.pem").read_bytes(), password=None
+    )
+    assert p12.key.public_key() == stored.public_key()
+    assert p12.cert.certificate.public_key() == stored.public_key()
+    assert p12.cert.friendly_name == b"example.org"
+    assert p12.additional_certs == []
+
+
+@pytest.mark.parametrize("newline", ["", "\n", "\r\n"])
+def test_p12_password_file_ignores_trailing_newline(env, monkeypatch, newline):
+    monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", "from-env-loses")
+    password_file = env["tmp"] / "pw.txt"
+    password_file.write_bytes((PASSWORD + newline).encode())
+    result = run(
+        env, "request", "-d", "*.example.org", "--sign",
+        "--format", "p12", "--password-file", str(password_file),
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "wildcard.example.org")
+    p12 = load_p12(directory, PASSWORD)
+    assert p12.cert.friendly_name == b"*.example.org"
+
+
+@pytest.mark.parametrize("env_value", [None, ""])
+@pytest.mark.parametrize("file_content", [None, "", "\n"])
+def test_p12_without_password_fails(env, monkeypatch, env_value, file_content):
+    if env_value is not None:
+        monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", env_value)
+    args = []
+    if file_content is not None:
+        password_file = env["tmp"] / "pw.txt"
+        password_file.write_text(file_content)
+        args = ["--password-file", str(password_file)]
+    result = run(
+        env, "request", "-d", "example.org", "--sign", "--format", "pem,p12", *args
+    )
+    assert result.exit_code != 0
+    assert "CERT_HELPER_P12_PASSWORD" in result.output
+    assert "--password-file" in result.output
+    assert not env["out"].exists()
+
+
+def test_p12_without_sign_needs_no_password(env):
+    result = run(env, "request", "-d", "example.org", "--format", "p12")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == ["example.org.csr.pem", "example.org.key.pem"]
+
+
+def test_p12_password_is_not_an_argument(env):
+    result = run(env, "request", "-d", "example.org", "--password", PASSWORD)
+    assert result.exit_code == 2
+    assert "No such option" in result.output
 
 
 def test_format_without_sign_writes_no_certificate(env):
@@ -229,6 +315,8 @@ def test_request_help_documents_formats(env):
         "pem        <name>.crt.pem",
         "fullchain  <name>.fullchain.pem",
         "combined   <name>.combined.pem",
+        "p12        <name>.p12",
+        "$CERT_HELPER_P12_PASSWORD or --password-file",
         "cert-helper request -d example.org --sign --format pem,combined\n",
     ):
         assert line in result.output
