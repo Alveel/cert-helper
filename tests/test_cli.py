@@ -6,7 +6,7 @@ import stat
 import pytest
 from click.testing import CliRunner
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
@@ -600,12 +600,17 @@ def test_top_level_help_shows_workflow(env):
     assert "cert-helper init" in result.output
     assert "cert-helper request -d example.org" in result.output
     assert "send the CSR to your CA" in result.output
+    assert "cert-helper finish -k KEY -c CERT" in result.output
 
 
 @pytest.mark.parametrize(
     "command, example",
     [
         ("request", "cert-helper request -d example.org -d www.example.org\n"),
+        (
+            "finish",
+            "cert-helper finish --key path/to/example.org.key.pem --cert issued.pem\n",
+        ),
         ("init", 'cert-helper init --country NL --organization "Foo Bar Ltd."\n'),
     ],
 )
@@ -665,3 +670,265 @@ def test_interactive_existing_key(env):
     assert not new_key.exists()
     pem = serialization.load_pem_private_key(key.read_bytes(), password=None)
     assert load_csr(csr).public_key() == pem.public_key()
+
+
+# --------------------------------------------------------------------------- #
+# finish: a throwaway root -> intermediate 1 -> intermediate 2 -> leaf CA
+# --------------------------------------------------------------------------- #
+
+
+def make_cert(cn, public_key, issuer_cn, signing_key, *, ca=False, sans=()):
+    now = datetime.datetime.now(datetime.UTC)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)] if cn else [])
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_cn)]))
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+    )
+    if sans:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(s) for s in sans]),
+            critical=False,
+        )
+    return builder.sign(signing_key, hashes.SHA256())
+
+
+def new_key():
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def to_pem(*certs):
+    return b"".join(c.public_bytes(serialization.Encoding.PEM) for c in certs)
+
+
+def write_pem(env, filename, *certs):
+    path = env["tmp"] / filename
+    path.write_bytes(to_pem(*certs))
+    return path
+
+
+def snapshot(env):
+    return {p: p.read_bytes() for p in env["out"].rglob("*") if p.is_file()}
+
+
+class CA:
+    """A root -> int1 -> int2 chain that issues ``leaf`` for a key from ``request``."""
+
+    def __init__(self, env):
+        result = run(env, "request", "-d", "example.org", "-d", "www.example.org")
+        assert result.exit_code == 0, result.output
+        [directory] = run_dirs(env, "example.org")
+        self.request_dir = directory
+        self.key_path = directory / "example.org.key.pem"
+        key = serialization.load_pem_private_key(
+            self.key_path.read_bytes(), password=None
+        )
+        self.root_key, self.int1_key, self.int2_key = new_key(), new_key(), new_key()
+        self.root = make_cert(
+            "Test Root", self.root_key.public_key(), "Test Root", self.root_key, ca=True
+        )
+        self.int1 = make_cert(
+            "Test Int 1",
+            self.int1_key.public_key(),
+            "Test Root",
+            self.root_key,
+            ca=True,
+        )
+        self.int2 = make_cert(
+            "Test Int 2",
+            self.int2_key.public_key(),
+            "Test Int 1",
+            self.int1_key,
+            ca=True,
+        )
+        self.leaf = self.issue("example.org", key.public_key())
+
+    def issue(self, cn, public_key, sans=("example.org", "www.example.org")):
+        return make_cert(cn, public_key, "Test Int 2", self.int2_key, sans=sans)
+
+
+@pytest.fixture
+def ca(env, stamps):
+    return CA(env)
+
+
+def finish(env, ca, *args):
+    return run(env, "finish", "--key", str(ca.key_path), *args)
+
+
+def finish_dir(env, ca):
+    """The run directory ``finish`` wrote (the one that isn't ``request``'s)."""
+    [directory] = [d for d in run_dirs(env, "example.org") if d != ca.request_dir]
+    return directory
+
+
+def certs_in(path):
+    return x509.load_pem_x509_certificates(path.read_bytes())
+
+
+def test_finish_single_pem_with_leaf_and_chain(env, ca):
+    key_bytes = ca.key_path.read_bytes()
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1, ca.root)
+    result = finish(env, ca, "--cert", str(cert))
+    assert result.exit_code == 0, result.output
+    assert "Test Root" in result.output  # note about the left-out root
+
+    directory = finish_dir(env, ca)
+    assert names(directory) == [
+        "example.org.chain.pem",
+        "example.org.crt.pem",
+        "example.org.fullchain.pem",
+    ]
+    assert certs_in(directory / "example.org.crt.pem") == [ca.leaf]
+    assert certs_in(directory / "example.org.chain.pem") == [ca.int2, ca.int1]
+    assert certs_in(directory / "example.org.fullchain.pem") == [
+        ca.leaf,
+        ca.int2,
+        ca.int1,
+    ]
+    assert ca.key_path.read_bytes() == key_bytes
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["separate", "shuffled", "duplicated", "leaf in --chain"],
+)
+def test_finish_orders_chain_from_any_input(env, ca, layout):
+    if layout == "separate":
+        args = ["--cert", write_pem(env, "leaf.pem", ca.leaf)]
+        args += ["--chain", write_pem(env, "int1.pem", ca.int1)]
+        args += ["--chain", write_pem(env, "root.pem", ca.root)]
+        args += ["--chain", write_pem(env, "int2.pem", ca.int2)]
+    elif layout == "shuffled":
+        args = ["--cert", write_pem(env, "all.pem", ca.root, ca.int1, ca.leaf, ca.int2)]
+    elif layout == "duplicated":
+        args = ["--cert", write_pem(env, "issued.pem", ca.leaf, ca.int2)]
+        args += ["--chain", write_pem(env, "chain.pem", ca.int1, ca.int2)]
+    else:
+        args = ["--cert", write_pem(env, "chain.pem", ca.int2, ca.int1)]
+        args += ["--chain", write_pem(env, "leaf.pem", ca.leaf)]
+    result = finish(env, ca, *map(str, args), "--format", "fullchain")
+    assert result.exit_code == 0, result.output
+
+    directory = finish_dir(env, ca)
+    assert names(directory) == ["example.org.fullchain.pem"]
+    assert certs_in(directory / "example.org.fullchain.pem") == [
+        ca.leaf,
+        ca.int2,
+        ca.int1,
+    ]
+
+
+def test_finish_combined_and_p12_include_key_and_chain(env, ca, monkeypatch):
+    monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", PASSWORD)
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int1, ca.int2)
+    result = finish(env, ca, "--cert", str(cert), "--format", "combined,p12")
+    assert result.exit_code == 0, result.output
+
+    directory = finish_dir(env, ca)
+    assert names(directory) == ["example.org.combined.pem", "example.org.p12"]
+    combined = directory / "example.org.combined.pem"
+    assert stat.S_IMODE(combined.stat().st_mode) == 0o600
+    assert combined.read_bytes() == ca.key_path.read_bytes() + to_pem(
+        ca.leaf, ca.int2, ca.int1
+    )
+
+    p12 = load_p12(directory, PASSWORD)
+    assert p12.cert.certificate == ca.leaf
+    assert p12.cert.friendly_name == b"example.org"
+    assert [c.certificate for c in p12.additional_certs] == [ca.int2, ca.int1]
+
+
+def test_finish_p12_without_password_writes_nothing(env, ca):
+    before = snapshot(env)
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
+    result = finish(env, ca, "--cert", str(cert), "--format", "p12")
+    assert result.exit_code != 0
+    assert "CERT_HELPER_P12_PASSWORD" in result.output
+    assert snapshot(env) == before
+
+
+def test_finish_certificate_not_matching_key_writes_nothing(env, ca):
+    before = snapshot(env)
+    other = ca.issue("example.org", new_key().public_key())
+    cert = write_pem(env, "issued.pem", other, ca.int2, ca.int1)
+    result = finish(env, ca, "--cert", str(cert))
+    assert result.exit_code == 1
+    assert "No certificate matches the private key" in result.output
+    assert snapshot(env) == before
+
+
+def test_finish_unrelated_certificate_is_an_error(env, ca):
+    before = snapshot(env)
+    stranger_key = new_key()
+    stranger = make_cert(
+        "Stranger CA", stranger_key.public_key(), "Stranger CA", stranger_key, ca=True
+    )
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
+    extra = write_pem(env, "extra.pem", stranger)
+    result = finish(env, ca, "--cert", str(cert), "--chain", str(extra))
+    assert result.exit_code == 1
+    assert "Not part of the certificate's chain: CN=Stranger CA" in result.output
+    assert snapshot(env) == before
+
+
+def test_finish_root_without_its_intermediates_is_an_error(env, ca):
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.root)
+    result = finish(env, ca, "--cert", str(cert))
+    assert result.exit_code == 1
+    assert "CN=Test Root" in result.output
+
+
+def test_finish_accepts_self_signed_certificate(env, stamps):
+    assert run(env, "request", "-d", "example.org", "--sign").exit_code == 0
+    [request_dir] = run_dirs(env, "example.org")
+    key = request_dir / "example.org.key.pem"
+    crt = request_dir / "example.org.crt.pem"
+    result = run(env, "finish", "--key", str(key), "--cert", str(crt))
+    assert result.exit_code == 0, result.output
+
+    [directory] = [d for d in run_dirs(env, "example.org") if d != request_dir]
+    assert names(directory) == ["example.org.crt.pem", "example.org.fullchain.pem"]
+    assert (directory / "example.org.crt.pem").read_bytes() == crt.read_bytes()
+
+
+def test_finish_each_run_gets_new_directory(env, ca):
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
+    for _ in range(2):
+        assert finish(env, ca, "--cert", str(cert)).exit_code == 0
+    assert len(run_dirs(env, "example.org")) == 3
+
+
+def test_finish_names_directory_after_dns_name_without_common_name(env, ca):
+    key = serialization.load_pem_private_key(ca.key_path.read_bytes(), password=None)
+    leaf = ca.issue("", key.public_key(), sans=["*.example.org", "example.org"])
+    cert = write_pem(env, "issued.pem", leaf, ca.int2, ca.int1)
+    result = finish(env, ca, "--cert", str(cert), "--format", "fullchain")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "wildcard.example.org")
+    assert names(directory) == ["wildcard.example.org.fullchain.pem"]
+
+
+def test_finish_refuses_common_name_that_is_not_a_domain(env, ca):
+    before = snapshot(env)
+    key = serialization.load_pem_private_key(ca.key_path.read_bytes(), password=None)
+    leaf = ca.issue("../../evil", key.public_key())
+    cert = write_pem(env, "issued.pem", leaf, ca.int2, ca.int1)
+    result = finish(env, ca, "--cert", str(cert))
+    assert result.exit_code == 1
+    assert "not a valid domain name" in result.output
+    assert snapshot(env) == before
+
+
+@pytest.mark.parametrize("content", [b"", b"not a certificate\n"])
+def test_finish_rejects_non_pem_certificate(env, ca, content):
+    cert = env["tmp"] / "issued.pem"
+    cert.write_bytes(content)
+    result = finish(env, ca, "--cert", str(cert))
+    assert result.exit_code == 1
+    assert "as PEM certificate(s)" in result.output
