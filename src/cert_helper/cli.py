@@ -336,9 +336,9 @@ def _formats_or_fail(ctx, param, values: tuple[str, ...]) -> tuple[str, ...]:
     formats = unique([f.strip() for v in values for f in v.split(",") if f.strip()])
     invalid = [f for f in formats if f not in FORMATS]
     if invalid or not formats:
+        problem = f"unknown format(s): {', '.join(invalid)}" if invalid else "empty"
         raise click.BadParameter(
-            f"unknown format(s): {', '.join(invalid) or repr('')}. "
-            f"Choose from: {', '.join(FORMATS)}.",
+            f"{problem}. Choose from: {', '.join(FORMATS)}.",
             ctx,
             param,
         )
@@ -498,7 +498,7 @@ def init(app: AppContext, force: bool, **fields: str | None):
     show_default=True,
     callback=_formats_or_fail,
     help="Certificate output format(s), repeatable or comma-separated; "
-    "only with --sign.",
+    "ignored without --sign.",
 )
 @click.pass_obj
 def request(

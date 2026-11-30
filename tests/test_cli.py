@@ -224,7 +224,7 @@ def test_format_without_sign_writes_no_certificate(env):
 def test_request_help_documents_formats(env):
     result = run(env, "request", "--help")
     assert result.exit_code == 0
-    assert "only with --sign" in result.output
+    assert "ignored without --sign" in result.output
     for line in (
         "pem        <name>.crt.pem",
         "fullchain  <name>.fullchain.pem",
