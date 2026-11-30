@@ -11,6 +11,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import click
 from cryptography import x509
@@ -34,22 +35,33 @@ Nameoid = dict[str, str | None]
 
 logger = logging.getLogger("cert_helper")
 
+
+class NameoidField(NamedTuple):
+    oid: x509.ObjectIdentifier
+    option: str  # `init` option name
+    prompt: str  # `init` question
+    help: str  # `init` option help
+
+
 # Settings keys under `nameoid`, in the order they appear in the subject.
 NAMEOID_FIELDS = {
-    "COUNTRY_NAME": NameOID.COUNTRY_NAME,
-    "STATE_OR_PROVINCE_NAME": NameOID.STATE_OR_PROVINCE_NAME,
-    "LOCALITY_NAME": NameOID.LOCALITY_NAME,
-    "ORGANIZATION_NAME": NameOID.ORGANIZATION_NAME,
-    "ORGANIZATIONAL_UNIT": NameOID.ORGANIZATIONAL_UNIT_NAME,
-}
-
-# `init` option, prompt and option help per settings key, in subject order.
-INIT_FIELDS = {
-    "COUNTRY_NAME": ("country", "Country (2-letter code)", "Subject C (2 letters)."),
-    "STATE_OR_PROVINCE_NAME": ("state", "State or province", "Subject ST."),
-    "LOCALITY_NAME": ("locality", "Locality (city)", "Subject L."),
-    "ORGANIZATION_NAME": ("organization", "Organisation", "Subject O."),
-    "ORGANIZATIONAL_UNIT": (
+    "COUNTRY_NAME": NameoidField(
+        NameOID.COUNTRY_NAME,
+        "country",
+        "Country (2-letter code)",
+        "Subject C (2 letters).",
+    ),
+    "STATE_OR_PROVINCE_NAME": NameoidField(
+        NameOID.STATE_OR_PROVINCE_NAME, "state", "State or province", "Subject ST."
+    ),
+    "LOCALITY_NAME": NameoidField(
+        NameOID.LOCALITY_NAME, "locality", "Locality (city)", "Subject L."
+    ),
+    "ORGANIZATION_NAME": NameoidField(
+        NameOID.ORGANIZATION_NAME, "organization", "Organisation", "Subject O."
+    ),
+    "ORGANIZATIONAL_UNIT": NameoidField(
+        NameOID.ORGANIZATIONAL_UNIT_NAME,
         "organizational-unit",
         "Organisational unit (internal CAs only)",
         "Subject OU.",
@@ -163,8 +175,8 @@ def build_subject(nameoid: Nameoid, common_name: str) -> x509.Name:
     """Build the x509 subject from the settings and the common name."""
     try:
         attributes = [
-            x509.NameAttribute(oid, nameoid[field])
-            for field, oid in NAMEOID_FIELDS.items()
+            x509.NameAttribute(spec.oid, nameoid[field])
+            for field, spec in NAMEOID_FIELDS.items()
             if nameoid.get(field)
         ]
         attributes.append(x509.NameAttribute(NameOID.COMMON_NAME, common_name))
@@ -375,7 +387,7 @@ class SubjectField(click.ParamType):
     name = "text"
 
     def __init__(self, field: str):
-        self.oid = NAMEOID_FIELDS[field]
+        self.oid = NAMEOID_FIELDS[field].oid
 
     def convert(self, value, param, ctx):
         value = value.strip()
@@ -392,20 +404,20 @@ def prompt_subject() -> Nameoid:
     click.echo("Your organisation's details. Leave a field empty to omit it.", err=True)
     return {
         field: click.prompt(
-            text,
+            spec.prompt,
             type=SubjectField(field),
             default="",
             show_default=False,
             err=True,
         )
-        for field, (_, text, _) in INIT_FIELDS.items()
+        for field, spec in NAMEOID_FIELDS.items()
     }
 
 
 def _subject_options(func):
-    for field, (option, _, help_text) in reversed(INIT_FIELDS.items()):
+    for field, spec in reversed(NAMEOID_FIELDS.items()):
         func = click.option(
-            f"--{option}", field, type=SubjectField(field), help=help_text
+            f"--{spec.option}", field, type=SubjectField(field), help=spec.help
         )(func)
     return func
 

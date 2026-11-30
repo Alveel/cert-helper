@@ -48,21 +48,12 @@ def stamps(monkeypatch):
     )
 
 
-def run(env, *args, input=None):
+def run(env, *args, input=None, settings_option=True):
+    settings = ["--settings", str(env["settings"])] if settings_option else []
     runner = CliRunner()
     return runner.invoke(
         cli,
-        ["--settings", str(env["settings"]), "--output-dir", str(env["out"]), *args],
-        input=input,
-        catch_exceptions=False,
-    )
-
-
-def run_without_settings_option(env, *args, input=None):
-    runner = CliRunner()
-    return runner.invoke(
-        cli,
-        ["--output-dir", str(env["out"]), *args],
+        [*settings, "--output-dir", str(env["out"]), *args],
         input=input,
         catch_exceptions=False,
     )
@@ -248,7 +239,7 @@ def test_missing_settings_fails(env):
 
 def test_request_without_any_settings_file_fails(env):
     env["settings"].unlink()
-    result = run_without_settings_option(env, "request", "-d", "example.org")
+    result = run(env, "request", "-d", "example.org", settings_option=False)
     assert result.exit_code == 1
     assert "cert-helper init" in result.output
     assert str(env["user_settings"]) in result.output
@@ -350,7 +341,7 @@ def test_init_invalid_flag_writes_nothing(env):
 
 
 def test_init_defaults_to_user_settings(env):
-    result = run_without_settings_option(env, "init", "--organization", "Foo")
+    result = run(env, "init", "--organization", "Foo", settings_option=False)
     assert result.exit_code == 0, result.output
     assert safe_load(env["user_settings"].read_text()) == {
         "nameoid": {"ORGANIZATION_NAME": "Foo"}
