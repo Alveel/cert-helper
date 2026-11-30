@@ -1,24 +1,52 @@
 [project]
 name = "cert-helper"
-version = "0.1.0"
-description = "A CLI utility to easily create SSL keys, CSR's and (self-signed) certificates."
+version = "0.2.0"
+description = "A CLI utility to easily create private keys, CSRs and (self-signed) certificates."
 authors = [
     {name = "Alwyn Kik", email = "alwyn@kik.pw"},
 ]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
 dependencies = [
-    "cryptography>=41.0.4",
     "click>=8.1.7",
+    "cryptography>=44.0.0",
     "pyyaml>=6.0.1",
 ]
-requires-python = ">=3.8"
-readme = "README.md"
-license = {text = "MIT"}
-
-[tool.pdm.dev-dependencies]
-dev = [
-    "black[d]>=23.10.1",
-    "flake8>=5.0.4",
-    "flake8-bugbear>=23.3.12",
-    "pre-commit>=3.5.0",
-    "pylint>=3.0.2",
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security :: Cryptography",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Alveel/cert-helper"
+Issues = "https://github.com/Alveel/cert-helper/issues"
+
+[project.scripts]
+cert-helper = "cert_helper.cli:cli"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.0.0",
+    "pytest>=8.3.0",
+    "ruff>=0.14.0",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF"]
+ignore = ["E501"]  # line length is handled by `ruff format`
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]

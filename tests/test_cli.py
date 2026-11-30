@@ -1,0 +1,318 @@
+import datetime
+import itertools
+import re
+import stat
+
+import pytest
+from click.testing import CliRunner
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.x509.oid import NameOID
+
+from cert_helper import cli as cli_module
+from cert_helper.cli import DEFAULT_SETTINGS, cli
+
+SETTINGS = """\
+nameoid:
+  COUNTRY_NAME: NL
+  ORGANIZATION_NAME: Example Org
+"""
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """Isolated working dir with a settings file and output dir."""
+    monkeypatch.chdir(tmp_path)
+    for var in ("CERT_HELPER_SETTINGS", "CERT_HELPER_OUTPUT", "CERT_HELPER_DEBUG"):
+        monkeypatch.delenv(var, raising=False)
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(SETTINGS)
+    return {"settings": settings, "out": tmp_path / "out", "tmp": tmp_path}
+
+
+@pytest.fixture
+def stamps(monkeypatch):
+    """Distinct run directory names for runs within the same second."""
+    count = itertools.count()
+    monkeypatch.setattr(
+        cli_module, "utc_stamp", lambda: f"20260101T0000{next(count):02d}Z"
+    )
+
+
+def run(env, *args, input=None):
+    runner = CliRunner()
+    return runner.invoke(
+        cli,
+        ["--settings", str(env["settings"]), "--output-dir", str(env["out"]), *args],
+        input=input,
+        catch_exceptions=False,
+    )
+
+
+def run_dirs(env, stem):
+    return sorted((env["out"] / stem).iterdir())
+
+
+def files(directory):
+    stem = directory.parent.name
+    return [directory / f"{stem}.{kind}.pem" for kind in ("key", "csr", "crt")]
+
+
+def load_csr(path):
+    return x509.load_pem_x509_csr(path.read_bytes())
+
+
+def sans(obj):
+    ext = obj.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    return ext.value.get_values_for_type(x509.DNSName)
+
+
+def test_create_writes_key_and_csr(env):
+    result = run(env, "create", "-d", "example.org", "-d", "www.example.org")
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    assert re.fullmatch(r"\d{8}T\d{6}Z", directory.name)
+    key, csr, crt = files(directory)
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert not crt.exists()
+    assert "BEGIN CERTIFICATE REQUEST" in result.stdout
+
+    req = load_csr(csr)
+    assert isinstance(req.public_key(), ec.EllipticCurvePublicKey)
+    assert sans(req) == ["example.org", "www.example.org"]
+    subject = req.subject
+    assert subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == (
+        "example.org"
+    )
+    assert subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)[0].value == (
+        "Example Org"
+    )
+    assert not subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+
+
+def test_wildcard_uses_safe_directory(env):
+    result = run(env, "create", "-d", "*.example.org", "-d", "example.org")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "wildcard.example.org")
+    key, csr, _ = files(directory)
+    assert key.exists()
+    assert sans(load_csr(csr)) == ["*.example.org", "example.org"]
+
+
+def test_self_signed_certificate_is_valid_now(env):
+    result = run(env, "create", "-d", "example.org", "--sign", "--validity", "30")
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    _, _, crt = files(directory)
+    cert = x509.load_pem_x509_certificate(crt.read_bytes())
+    now = datetime.datetime.now(datetime.UTC)
+    assert cert.not_valid_before_utc <= now < cert.not_valid_after_utc
+    assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days == 30
+    assert sans(cert) == ["example.org"]
+    assert cert.subject == cert.issuer
+
+
+@pytest.mark.usefixtures("stamps")
+def test_each_run_gets_new_directory_and_key(env):
+    run(env, "create", "-d", "example.org")
+    run(env, "create", "-d", "example.org")
+
+    first, second = run_dirs(env, "example.org")
+    assert files(first)[0].read_bytes() != files(second)[0].read_bytes()
+
+
+def test_existing_run_directory_fails(env, monkeypatch):
+    monkeypatch.setattr(cli_module, "utc_stamp", lambda: "20260101T000000Z")
+    run(env, "create", "-d", "example.org")
+    key, csr, _ = files(env["out"] / "example.org" / "20260101T000000Z")
+    before = key.read_bytes(), csr.read_bytes()
+
+    result = run(env, "create", "-d", "example.org")
+    assert result.exit_code == 1
+    assert "already exists" in result.output
+    assert (key.read_bytes(), csr.read_bytes()) == before
+
+
+@pytest.mark.usefixtures("stamps")
+def test_key_option_reuses_key_with_new_settings(env):
+    run(env, "create", "-d", "example.org", "-t", "rsa")
+    [first] = run_dirs(env, "example.org")
+    key, _, _ = files(first)
+
+    env["settings"].write_text("nameoid:\n  ORGANIZATION_NAME: New Org\n")
+    result = run(env, "create", "-d", "example.org", "--key", str(key), "--sign")
+    assert result.exit_code == 0, result.output
+
+    _, second = run_dirs(env, "example.org")
+    new_key, csr, crt = files(second)
+    assert not new_key.exists()
+    pem = serialization.load_pem_private_key(key.read_bytes(), password=None)
+    req = load_csr(csr)
+    assert req.public_key() == pem.public_key()
+    assert req.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)[0].value == (
+        "New Org"
+    )
+    cert = x509.load_pem_x509_certificate(crt.read_bytes())
+    assert cert.public_key() == pem.public_key()
+
+
+def test_key_and_type_conflict(env):
+    run(env, "create", "-d", "example.org")
+    [directory] = run_dirs(env, "example.org")
+    key, _, _ = files(directory)
+    result = run(env, "create", "-d", "example.org", "--key", str(key), "-t", "ec")
+    assert result.exit_code == 2
+    assert "--type only applies to new keys" in result.output
+
+
+def test_invalid_key_file(env):
+    key = env["tmp"] / "bad.pem"
+    key.write_text("garbage")
+    result = run(env, "create", "-d", "example.org", "--key", str(key))
+    assert result.exit_code == 1
+    assert "openssl pkey" in result.output
+    assert not env["out"].exists()
+
+
+def test_rsa_key(env):
+    result = run(env, "create", "-d", "example.org", "-t", "rsa")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    _, csr, _ = files(directory)
+    assert isinstance(load_csr(csr).public_key(), rsa.RSAPublicKey)
+
+
+def test_common_name_too_long(env):
+    domain = "a" * 60 + ".example.org"
+    result = run(env, "create", "-d", domain)
+    assert result.exit_code == 1
+    assert "Invalid subject" in result.output
+    assert not env["out"].exists()
+
+
+def test_punycode_domain(env):
+    result = run(env, "create", "-d", "xn--80ak6aa92e.xn--p1ai")
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("domain", ["'example.org'", "localhost", "-a.example.org"])
+def test_invalid_domain_value(env, domain):
+    result = run(env, "create", "-d", domain)
+    assert result.exit_code == 2
+    assert "invalid domain" in result.output
+
+
+def test_invalid_domain_is_rejected(env):
+    result = run(env, "create", "-d", "example.org", "-d", "not a domain")
+    assert result.exit_code == 2
+    assert "invalid domain" in result.output
+    assert not env["out"].exists()
+
+
+def test_unknown_settings_field(env):
+    env["settings"].write_text("nameoid:\n  COMMON_NAME: nope\n")
+    result = run(env, "create", "-d", "example.org")
+    assert result.exit_code == 1
+    assert "Unknown nameoid field" in result.output
+
+
+def test_missing_settings_fails(env):
+    env["settings"].unlink()
+    result = run(env, "create", "-d", "example.org")
+    assert result.exit_code == 1
+    assert "cert-helper init" in result.output
+    assert not env["settings"].exists()
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("- a\n", "must be a mapping"),
+        ("[]\n", "must be a mapping"),
+        ("false\n", "must be a mapping"),
+        ("0\n", "must be a mapping"),
+        ("nameoid: [a]\n", "must be a mapping"),
+        ("nameoid: []\n", "must be a mapping"),
+        ("nameoid: false\n", "must be a mapping"),
+        ("nameoids: {}\n", "Unknown setting"),
+        ("nameoid:\n  COUNTRY_NAME: NO\n", "must be text"),
+        ("nameoid:\n  COUNTRY_NAME: NLD\n", "Invalid subject"),
+    ],
+)
+def test_invalid_settings(env, content, message):
+    env["settings"].write_text(content)
+    result = run(env, "create", "-d", "example.org")
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_init_refuses_to_overwrite(env):
+    result = run(env, "init")
+    assert result.exit_code == 1
+    assert env["settings"].read_text() == SETTINGS
+
+    result = run(env, "init", "--force")
+    assert result.exit_code == 0
+    assert env["settings"].read_text() == DEFAULT_SETTINGS
+
+
+def test_init_writes_settings_path(env):
+    target = env["tmp"] / "new" / "settings.yaml"
+    runner = CliRunner()
+    result = runner.invoke(cli, ["--settings", str(target), "init"])
+    assert result.exit_code == 0, result.output
+    assert target.read_text() == DEFAULT_SETTINGS
+
+
+def test_settings_found_in_working_directory(env):
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["--output-dir", str(env["out"]), "create", "-d", "example.org"]
+    )
+    assert result.exit_code == 0, result.output
+
+
+def test_interactive_new_key(env):
+    answers = [
+        "''",  # not a domain, asked again
+        "Example.ORG",  # primary domain, normalised to lowercase
+        "bad domain",  # rejected, asked again
+        "www.example.org",
+        "",  # done with extra domains
+        "",  # new key
+        "rsa",
+        "y",  # self-signed
+        "10",
+    ]
+    result = run(env, "interactive", input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+    assert "not a valid domain name" in result.output
+
+    [directory] = run_dirs(env, "example.org")
+    key, csr, crt = files(directory)
+    assert key.exists() and crt.exists()
+    assert isinstance(load_csr(csr).public_key(), rsa.RSAPublicKey)
+    assert sans(load_csr(csr)) == ["example.org", "www.example.org"]
+
+
+def test_interactive_existing_key(env):
+    key = env["tmp"] / "existing.pem"
+    key.write_bytes(
+        ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    answers = ["example.org", "", "missing.pem", str(key), "n"]
+    result = run(env, "interactive", input="\n".join(answers) + "\n")
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    new_key, csr, _ = files(directory)
+    assert not new_key.exists()
+    pem = serialization.load_pem_private_key(key.read_bytes(), password=None)
+    assert load_csr(csr).public_key() == pem.public_key()
