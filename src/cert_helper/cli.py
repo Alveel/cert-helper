@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from yaml import YAMLError, safe_dump, safe_load
 
+from cert_helper.chain import ChainError, build_chain, describe
 from cert_helper.formats import (
     DEFAULT_FORMATS,
     FORMATS,
@@ -243,6 +244,35 @@ def load_key(path: Path) -> PrivateKey:
     return key
 
 
+def load_certificates(path: Path) -> list[x509.Certificate]:
+    """Load one or more PEM certificates."""
+    try:
+        return x509.load_pem_x509_certificates(path.read_bytes())
+    except (OSError, ValueError) as err:
+        raise click.ClickException(
+            f"Cannot load {path} as PEM certificate(s) ({err})."
+        ) from err
+
+
+def certificate_domain(cert: x509.Certificate) -> str:
+    """The certificate's common name, else its first DNS name, validated."""
+    names = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    if not names:
+        try:
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+            names = san.value.get_values_for_type(x509.DNSName)
+        except x509.ExtensionNotFound:
+            pass
+    if not names:
+        raise click.ClickException("The certificate has no common name or DNS name.")
+    domain = normalise_domain(str(names[0]))
+    if not validate_dnsname(domain):
+        raise click.ClickException(
+            f"The certificate's name {names[0]!r} is not a valid domain name."
+        )
+    return domain
+
+
 def _san(domains: list[str]) -> x509.SubjectAlternativeName:
     return x509.SubjectAlternativeName([x509.DNSName(d) for d in domains])
 
@@ -405,14 +435,15 @@ def _p12_password_or_fail(password_file: Path | None) -> bytes:
 @click.version_option(package_name=APP_NAME)
 @click.pass_context
 def cli(ctx: click.Context, settings_path: Path | None, output_dir: Path, debug: bool):
-    """Create private keys and certificate signing requests (CSRs).
+    """Create private keys and CSRs, and turn issued certificates into server files.
 
     \b
     Workflow:
       0. cert-helper init                     once: save your organisation's details
       1. cert-helper request -d example.org   create a private key and CSR
       2. send the CSR to your CA
-      3. use the certificate your CA sends back together with the private key
+      3. cert-helper finish -k KEY -c CERT    write the certificate your CA sent
+                                              in the formats your server needs
 
     Run 'cert-helper COMMAND --help' for details and examples.
     """
@@ -588,6 +619,99 @@ def request(
         validity=validity if sign else None,
         formats=formats,
         p12_password=password,
+    )
+
+
+@cli.command()
+@click.option(
+    "--key",
+    "-k",
+    "key_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The unencrypted PEM private key you made the CSR with.",
+)
+@click.option(
+    "--cert",
+    "-c",
+    "cert_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="PEM certificate from your CA; may also contain the chain.",
+)
+@click.option(
+    "--chain",
+    "chain_paths",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="PEM intermediate certificate(s). Repeat for more files.",
+)
+@click.option(
+    "--format",
+    "formats",
+    multiple=True,
+    default=[",".join(DEFAULT_FORMATS)],
+    show_default=True,
+    callback=_formats_or_fail,
+    help="Output format(s), repeatable or comma-separated.",
+)
+@click.option(
+    "--password-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=f"File with the p12 password; overrides {P12_PASSWORD_ENV}.",
+)
+@click.pass_obj
+def finish(
+    app: AppContext,
+    key_path: Path,
+    cert_path: Path,
+    chain_paths: tuple[Path, ...],
+    formats: tuple[str, ...],
+    password_file: Path | None,
+):
+    """Turn the certificate your CA sent into the files your server needs.
+
+    The certificate is the one in --cert or --chain that matches --key; the
+    others must form its chain, in any order. A self-signed root is left out.
+    Each run writes to a new directory OUTPUT_DIR/<domain>/<UTC time>/, named
+    after the certificate's common name (or first DNS name if it has none).
+    The key is not copied there. Formats:
+
+    \b
+      pem        <name>.crt.pem (+ <name>.chain.pem if there is a chain)
+      fullchain  <name>.fullchain.pem: certificate, then chain
+      combined   <name>.combined.pem: key, certificate, chain; mode 0600
+      p12        <name>.p12: key, certificate, chain; AES-encrypted, mode 0600
+
+    p12 needs a password from $CERT_HELPER_P12_PASSWORD or --password-file.
+
+    \b
+    Examples:
+      cert-helper finish --key path/to/example.org.key.pem --cert issued.pem
+      cert-helper finish -k example.org.key.pem -c issued.pem --chain intermediate.pem
+      cert-helper finish -k example.org.key.pem -c issued.pem --format fullchain,p12
+    """
+    password = _p12_password_or_fail(password_file) if "p12" in formats else None
+    key = load_key(key_path)
+    certs = [c for path in (cert_path, *chain_paths) for c in load_certificates(path)]
+    try:
+        chain = build_chain(key.public_key(), certs)
+    except ChainError as err:
+        raise click.ClickException(str(err)) from err
+    if chain.root is not None:
+        logger.info("Leaving out root certificate %s", describe(chain.root))
+    domain = certificate_domain(chain.leaf)
+    name = safe_name(domain)
+    directory = make_run_directory(app.output_dir, name)
+    write_formats(
+        directory,
+        name,
+        formats,
+        key,
+        chain.leaf,
+        chain.intermediates,
+        friendly_name=domain,
+        password=password,
     )
 
 

@@ -1,7 +1,8 @@
 # Cert Helper
 
 A small CLI to create private keys, certificate signing requests (CSRs) and,
-optionally, self-signed certificates.
+optionally, self-signed certificates, and to turn the certificate your CA
+sends back into the files your server needs.
 
 - Key types: EC (P-256, default) and RSA (4096 bit).
 - Wildcard domains are supported (`*.example.org` is stored as `wildcard.example.org`).
@@ -70,7 +71,9 @@ copy it to their per-user location.
 
 1. `cert-helper request` creates a private key and CSR.
 2. Send the CSR to your CA.
-3. Use the certificate your CA sends back together with the private key.
+3. `cert-helper finish` writes the certificate your CA sends back in the
+   formats your server needs. See
+   [Getting your certificate signed](#getting-your-certificate-signed).
 
 ```shell
 # Key + CSR for one or more domains (first is the common name)
@@ -107,8 +110,8 @@ out/example.org/20261130T142501Z/
 └── example.org.fullchain.pem   # with --sign, format fullchain
 ```
 
-With `--sign`, `--format` (repeatable or comma-separated, default
-`pem,fullchain`) picks the certificate files:
+With `--sign` (and always with `finish`), `--format` (repeatable or
+comma-separated, default `pem,fullchain`) picks the certificate files:
 
 | Format      | File                                                |
 |-------------|-----------------------------------------------------|
@@ -131,6 +134,34 @@ keytool -importkeystore -srckeystore example.org.p12 -srcstoretype PKCS12 -destk
 `openssl pkey -in KEY -out key.pem`.
 
 Set `CERT_HELPER_DEBUG=1` or pass `--debug` for verbose logging.
+
+## Getting your certificate signed
+
+1. Create a key and CSR:
+
+   ```shell
+   cert-helper request -d example.org -d www.example.org
+   ```
+
+2. Send `out/example.org/<time>/example.org.csr.pem` to your CA. Keep the
+   `.key.pem` next to it; never send the key.
+3. Your CA sends back a certificate, usually with one or more intermediate
+   certificates, in one PEM file or several. Turn them into the files your
+   server needs:
+
+   ```shell
+   cert-helper finish \
+     --key out/example.org/<time>/example.org.key.pem \
+     --cert issued.pem --chain intermediate.pem \
+     --format fullchain,p12
+   ```
+
+`finish` picks the certificate that matches the key and refuses if none
+does. It orders the intermediates from the certificate upwards, whatever
+order they came in, and leaves out a self-signed root. A certificate that
+is not part of the chain is an error. The output goes to a new directory
+named after the certificate's common name (or its first DNS name if it has
+none); the key is not copied there or changed.
 
 ## Non-goals
 

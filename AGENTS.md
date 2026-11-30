@@ -14,7 +14,7 @@ Single-context: one `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agent
 
 ## Project
 
-Python CLI (`cert-helper`) packaged with uv; code in `src/cert_helper/` (`cli.py`; `formats.py` writes certificate output formats), tests in `tests/`.
+Python CLI (`cert-helper`) packaged with uv; code in `src/cert_helper/` (`cli.py`; `formats.py` writes certificate output formats; `chain.py` picks the leaf and orders its chain), tests in `tests/`.
 
 - Setup: `uv sync`. Tests: `uv run pytest`. Lint/format: `uv run ruff check .` and `uv run ruff format .`.
 - Never touch the repo-root `out/` directory or `settings.yaml`: they hold real private keys and organisation data. Smoke-test with `--output-dir` and `--settings` pointing into `./.scratch/`.
