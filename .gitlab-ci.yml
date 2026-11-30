@@ -2,7 +2,7 @@
 #
 # Required:
 #   RUNNER_TAG       runner tag for all jobs
-#   CI_PYTHON_IMAGE  job image with Python 3.11+ and venv
+#   CI_PYTHON_IMAGE  job image with Python 3.13+ and venv
 #   PYPI_INDEX_URL   package index (its /simple URL)
 #
 # Optional; the publish job runs on `v*` tags only if UV_PUBLISH_URL is set:

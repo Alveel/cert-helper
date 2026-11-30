@@ -11,7 +11,7 @@ Built on [cryptography], [click] and [PyYAML].
 
 ## Install
 
-Requires Python 3.11+ and [uv].
+Requires Python 3.13+ and [uv].
 
 ```shell
 uv tool install git+https://github.com/Alveel/cert-helper.git
@@ -125,7 +125,7 @@ uv run pre-commit install   # run ruff on every commit
 uv run cert-helper --help   # run from the checkout
 ```
 
-GitHub Actions runs lint and tests on Python 3.11–3.14. GitLab CI runs lint,
+GitHub Actions runs lint and tests on Python 3.13–3.14. GitLab CI runs lint,
 tests (on the image's Python) and build, and publishes `v*` tags to a private
 index; it is configured entirely through CI/CD variables, listed at the top of
 `.gitlab-ci.yml`.
