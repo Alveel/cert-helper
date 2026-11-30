@@ -268,6 +268,18 @@ def test_p12_password_file_ignores_trailing_newline(env, monkeypatch, newline):
     assert p12.cert.friendly_name == b"*.example.org"
 
 
+def test_p12_password_file_keeps_lone_carriage_return(env):
+    password_file = env["tmp"] / "pw.txt"
+    password_file.write_bytes((PASSWORD + "\r").encode())
+    result = run(
+        env, "request", "-d", "example.org", "--sign",
+        "--format", "p12", "--password-file", str(password_file),
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    load_p12(directory, PASSWORD + "\r")
+
+
 @pytest.mark.parametrize("env_value", [None, ""])
 @pytest.mark.parametrize("file_content", [None, "", "\n"])
 def test_p12_without_password_fails(env, monkeypatch, env_value, file_content):

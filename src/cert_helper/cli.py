@@ -356,13 +356,16 @@ def _formats_or_fail(ctx, param, values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(formats)
 
 
-def p12_password(password_file: Path | None) -> bytes:
+def _p12_password_or_fail(password_file: Path | None) -> bytes:
     """The p12 password from ``password_file``, else from the environment.
 
-    One trailing newline in the file is ignored. Missing or empty is an error.
+    One trailing newline (LF or CRLF) in the file is ignored. Missing or
+    empty is an error.
     """
     if password_file is not None:
-        password = password_file.read_bytes().removesuffix(b"\n").removesuffix(b"\r")
+        password = password_file.read_bytes()
+        if password.endswith(b"\n"):
+            password = password[:-1].removesuffix(b"\r")
     else:
         password = os.environ.get(P12_PASSWORD_ENV, "").encode()
     if not password:
@@ -531,7 +534,8 @@ def init(app: AppContext, force: bool, **fields: str | None):
 @click.option(
     "--password-file",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help=f"File with the p12 password; overrides {P12_PASSWORD_ENV}.",
+    help=f"File with the p12 password; overrides {P12_PASSWORD_ENV}. "
+    "Ignored without --sign.",
 )
 @click.pass_obj
 def request(
@@ -569,7 +573,9 @@ def request(
     """
     if key_path and key_type:
         raise click.UsageError("--type only applies to new keys, not --key.")
-    password = p12_password(password_file) if sign and "p12" in formats else None
+    password = (
+        _p12_password_or_fail(password_file) if sign and "p12" in formats else None
+    )
     domains = _domains_or_fail(domain)
     nameoid = load_settings(app.settings_path)
     key = load_key(key_path) if key_path else generate_key(key_type or DEFAULT_KEY_TYPE)

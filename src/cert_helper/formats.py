@@ -71,8 +71,7 @@ def write_formats(
             key_pem(key) + crt + chain_pem,
             mode=0o600,
         )
-    if "p12" in formats:
-        assert password  # checked above
+    if "p12" in formats and password:
         write_new(
             directory / f"{name}.p12",
             pkcs12.serialize_key_and_certificates(
