@@ -917,15 +917,23 @@ def wizard(app: AppContext) -> None:
 
 
 def _wizard_finish(app: AppContext) -> None:
-    key = _prompt_run_key(app.output_dir)
-    certs = click.prompt("Certificate file from your CA", type=Certificates(), err=True)
-    certs += click.prompt(
-        "Chain files, comma-separated (empty for none)",
-        type=Certificates(),
-        default="",
-        show_default=False,
-        err=True,
-    )
+    while True:
+        key = _prompt_run_key(app.output_dir)
+        certs = click.prompt(
+            "Certificate file from your CA", type=Certificates(), err=True
+        )
+        certs += click.prompt(
+            "Chain files, comma-separated (empty for none)",
+            type=Certificates(),
+            default="",
+            show_default=False,
+            err=True,
+        )
+        try:
+            build_chain(key.public_key(), certs)
+            break
+        except ChainError as err:
+            click.echo(f"{err} Check the key and certificate.", err=True)
     formats = _prompt_formats()
     password = _prompt_p12_password(formats)
     directory = write_issued(app.output_dir, key, certs, formats, password)

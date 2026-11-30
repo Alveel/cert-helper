@@ -601,6 +601,7 @@ def test_top_level_help_shows_workflow(env):
     assert "cert-helper request -d example.org" in result.output
     assert "send the CSR to your CA" in result.output
     assert "cert-helper finish -k KEY -c CERT" in result.output
+    assert "without a command for a guided wizard" in result.output
 
 
 @pytest.mark.parametrize(
@@ -1137,3 +1138,15 @@ def test_wizard_finish_takes_key_path_and_p12(env, ca, monkeypatch):
     p12 = load_p12(finish_dir(env, ca), "pw")
     assert p12.cert.certificate == ca.leaf
     assert [c.certificate for c in p12.additional_certs] == [ca.int2, ca.int1]
+
+
+def test_wizard_finish_asks_again_for_certificate_not_matching_key(
+    env, ca, monkeypatch
+):
+    other = write_pem(env, "other.pem", ca.issue("example.org", new_key().public_key()))
+    cert = write_pem(env, "issued.pem", ca.leaf)
+    answers = ["2", "1", str(other), "", "1", str(cert), "", ""]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+    assert "No certificate matches the private key." in result.output
+    assert certs_in(finish_dir(env, ca) / "example.org.crt.pem") == [ca.leaf]
