@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +19,15 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from yaml import YAMLError, safe_dump, safe_load
 
+from cert_helper.formats import (
+    DEFAULT_FORMATS,
+    FORMATS,
+    PrivateKey,
+    key_pem,
+    write_formats,
+    write_new,
+)
+
 APP_NAME = "cert-helper"
 SETTINGS_ENV = "CERT_HELPER_SETTINGS"
 OUTPUT_ENV = "CERT_HELPER_OUTPUT"
@@ -30,7 +38,6 @@ DEFAULT_KEY_TYPE = "ec"
 DEFAULT_VALIDITY = 365
 RSA_KEY_SIZE = 4096
 
-PrivateKey = ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey
 Nameoid = dict[str, str | None]
 
 logger = logging.getLogger("cert_helper")
@@ -234,14 +241,6 @@ def load_key(path: Path) -> PrivateKey:
     return key
 
 
-def _write_new(path: Path, data: bytes, mode: int = 0o644) -> None:
-    """Write a file that must not exist yet, created with ``mode``."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with os.fdopen(fd, "wb") as file:
-        file.write(data)
-    logger.info("Saved %s", path)
-
-
 def _san(domains: list[str]) -> x509.SubjectAlternativeName:
     return x509.SubjectAlternativeName([x509.DNSName(d) for d in domains])
 
@@ -283,33 +282,28 @@ def issue(
     key: PrivateKey,
     new_key: bool,
     validity: int | None,
+    formats: tuple[str, ...] = DEFAULT_FORMATS,
 ) -> None:
     """Write a CSR to a new run directory, plus the key if ``new_key``.
 
-    With ``validity`` (days), also write a self-signed certificate. The CSR and
-    certificate are also printed.
+    With ``validity`` (days), also write a self-signed certificate in
+    ``formats``. The CSR and certificate are also printed.
     """
     subject = build_subject(nameoid, domains[0])
     name = safe_name(domains[0])
     directory = make_run_directory(output_dir, name)
 
     if new_key:
-        key_pem = key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-        _write_new(directory / f"{name}.key.pem", key_pem, mode=0o600)
+        write_new(directory / f"{name}.key.pem", key_pem(key), mode=0o600)
 
     csr_pem = build_csr(key, subject, domains).public_bytes(serialization.Encoding.PEM)
-    _write_new(directory / f"{name}.csr.pem", csr_pem)
+    write_new(directory / f"{name}.csr.pem", csr_pem)
     click.echo(csr_pem.decode(), nl=False)
 
     if validity is not None:
         cert = build_certificate(key, subject, domains, validity)
-        crt_pem = cert.public_bytes(serialization.Encoding.PEM)
-        _write_new(directory / f"{name}.crt.pem", crt_pem)
-        click.echo(crt_pem.decode(), nl=False)
+        write_formats(directory, name, formats, key, cert)
+        click.echo(cert.public_bytes(serialization.Encoding.PEM).decode(), nl=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -335,6 +329,20 @@ def _domains_or_fail(values: tuple[str, ...]) -> list[str]:
             f"invalid domain name(s): {', '.join(invalid)}", param_hint="'--domain'"
         )
     return unique([normalise_domain(v) for v in values])
+
+
+def _formats_or_fail(ctx, param, values: tuple[str, ...]) -> tuple[str, ...]:
+    """Split comma-separated ``--format`` values and check each one."""
+    formats = unique([f.strip() for v in values for f in v.split(",") if f.strip()])
+    invalid = [f for f in formats if f not in FORMATS]
+    if invalid or not formats:
+        raise click.BadParameter(
+            f"unknown format(s): {', '.join(invalid) or repr('')}. "
+            f"Choose from: {', '.join(FORMATS)}.",
+            ctx,
+            param,
+        )
+    return tuple(formats)
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -482,6 +490,16 @@ def init(app: AppContext, force: bool, **fields: str | None):
     show_default=True,
     help="Self-signed certificate validity, in days.",
 )
+@click.option(
+    "--format",
+    "formats",
+    multiple=True,
+    default=[",".join(DEFAULT_FORMATS)],
+    show_default=True,
+    callback=_formats_or_fail,
+    help="Certificate output format(s), repeatable or comma-separated; "
+    "only with --sign.",
+)
 @click.pass_obj
 def request(
     app: AppContext,
@@ -490,18 +508,25 @@ def request(
     key_type: str | None,
     sign: bool,
     validity: int,
+    formats: tuple[str, ...],
 ):
     """Create a private key and CSR to send to your CA.
 
     The first domain is the common name. Each run writes to a new directory
     OUTPUT_DIR/<domain>/<UTC time>/. With --sign, also create a self-signed
-    certificate for testing.
+    certificate for testing, in each --format:
+
+    \b
+      pem        <name>.crt.pem (+ <name>.chain.pem if there is a chain)
+      fullchain  <name>.fullchain.pem: certificate, then chain
+      combined   <name>.combined.pem: key, certificate, chain; mode 0600
 
     \b
     Examples:
       cert-helper request -d example.org -d www.example.org
       cert-helper request -d '*.example.org' -d example.org -t rsa
       cert-helper request -d example.org --sign -v 90
+      cert-helper request -d example.org --sign --format pem,combined
       cert-helper request -d example.org --key path/to/example.org.key.pem
     """
     if key_path and key_type:
@@ -516,6 +541,7 @@ def request(
         key=key,
         new_key=key_path is None,
         validity=validity if sign else None,
+        formats=formats,
     )
 
 

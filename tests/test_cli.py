@@ -101,6 +101,139 @@ def test_request_writes_key_and_csr(env):
     assert not subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
 
 
+def pem_labels(path):
+    return re.findall(r"-----BEGIN ([A-Z ]+)-----", path.read_text())
+
+
+def names(directory):
+    return sorted(p.name for p in directory.iterdir())
+
+
+def test_sign_writes_pem_and_fullchain_by_default(env):
+    result = run(env, "request", "-d", "example.org", "--sign")
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == [
+        "example.org.crt.pem",
+        "example.org.csr.pem",
+        "example.org.fullchain.pem",
+        "example.org.key.pem",
+    ]
+    crt = directory / "example.org.crt.pem"
+    fullchain = directory / "example.org.fullchain.pem"
+    assert fullchain.read_bytes() == crt.read_bytes()
+    assert pem_labels(crt) == ["CERTIFICATE"]
+
+
+def test_combined_format_is_owner_only_key_then_certificate(env):
+    result = run(env, "request", "-d", "example.org", "--sign", "--format", "combined")
+    assert result.exit_code == 0, result.output
+    assert "PRIVATE KEY" not in result.stdout
+
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == [
+        "example.org.combined.pem",
+        "example.org.csr.pem",
+        "example.org.key.pem",
+    ]
+    combined = directory / "example.org.combined.pem"
+    assert stat.S_IMODE(combined.stat().st_mode) == 0o600
+    assert pem_labels(combined) == ["EC PRIVATE KEY", "CERTIFICATE"]
+
+    data = combined.read_bytes()
+    key = serialization.load_pem_private_key(data, password=None)
+    cert = x509.load_pem_x509_certificate(data)
+    stored = directory / "example.org.key.pem"
+    assert (
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+        == stored.read_bytes()
+    )
+    assert cert.public_key() == key.public_key()
+
+
+def test_combined_format_with_key_option_contains_that_key(env):
+    existing = env["tmp"] / "existing.pem"
+    private = ec.generate_private_key(ec.SECP256R1())
+    existing.write_bytes(
+        private.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    result = run(
+        env, "request", "-d", "example.org", "--key", str(existing),
+        "--sign", "--format", "combined",
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == ["example.org.combined.pem", "example.org.csr.pem"]
+    data = (directory / "example.org.combined.pem").read_bytes()
+    key = serialization.load_pem_private_key(data, password=None)
+    assert key.public_key() == private.public_key()
+
+
+@pytest.mark.parametrize(
+    "format_args",
+    [
+        ["--format", "pem,fullchain,combined"],
+        ["--format", "pem", "--format", "fullchain", "--format", "combined"],
+        ["--format", "combined, pem", "--format", "fullchain,pem"],
+    ],
+)
+def test_all_formats(env, format_args):
+    result = run(env, "request", "-d", "example.org", "--sign", *format_args)
+    assert result.exit_code == 0, result.output
+
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == [
+        "example.org.combined.pem",
+        "example.org.crt.pem",
+        "example.org.csr.pem",
+        "example.org.fullchain.pem",
+        "example.org.key.pem",
+    ]
+    assert not list(directory.glob("*.chain.pem"))
+    # Nothing is written outside the run directory.
+    written = sorted(p for p in env["out"].rglob("*") if p.is_file())
+    assert written == sorted(directory.iterdir())
+    assert env["settings"].read_text() == SETTINGS
+
+
+@pytest.mark.parametrize("value", ["pem,p12", "der", ""])
+def test_unknown_format_is_usage_error(env, value):
+    result = run(env, "request", "-d", "example.org", "--sign", "--format", value)
+    assert result.exit_code == 2
+    assert "pem, fullchain, combined" in result.output
+    assert not env["out"].exists()
+
+
+def test_format_without_sign_writes_no_certificate(env):
+    result = run(env, "request", "-d", "example.org", "--format", "combined")
+    assert result.exit_code == 0, result.output
+    [directory] = run_dirs(env, "example.org")
+    assert names(directory) == ["example.org.csr.pem", "example.org.key.pem"]
+
+
+def test_request_help_documents_formats(env):
+    result = run(env, "request", "--help")
+    assert result.exit_code == 0
+    assert "only with --sign" in result.output
+    for line in (
+        "pem        <name>.crt.pem",
+        "fullchain  <name>.fullchain.pem",
+        "combined   <name>.combined.pem",
+        "cert-helper request -d example.org --sign --format pem,combined\n",
+    ):
+        assert line in result.output
+
+
 def test_wildcard_uses_safe_directory(env):
     result = run(env, "request", "-d", "*.example.org", "-d", "example.org")
     assert result.exit_code == 0, result.output

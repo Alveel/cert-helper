@@ -79,6 +79,9 @@ cert-helper request -d example.org -d www.example.org
 # Wildcard, RSA key, plus a self-signed certificate valid for 90 days
 cert-helper request -d '*.example.org' -d example.org -t rsa --sign -v 90
 
+# Self-signed certificate as separate files and as one key+certificate file
+cert-helper request -d example.org --sign --format pem,combined
+
 # New CSR (e.g. after changing settings) for an existing key
 cert-helper request -d example.org --key path/to/example.org.key.pem
 
@@ -95,10 +98,20 @@ named after the UTC time:
 
 ```text
 out/example.org/20261130T142501Z/
-├── example.org.key.pem   # private key (mode 0600), not written with --key
-├── example.org.csr.pem   # send this to your CA
-└── example.org.crt.pem   # only with --sign
+├── example.org.key.pem         # private key (mode 0600), not written with --key
+├── example.org.csr.pem         # send this to your CA
+├── example.org.crt.pem         # with --sign, format pem
+└── example.org.fullchain.pem   # with --sign, format fullchain
 ```
+
+With `--sign`, `--format` (repeatable or comma-separated, default
+`pem,fullchain`) picks the certificate files:
+
+| Format      | File                                              |
+|-------------|---------------------------------------------------|
+| `pem`       | `.crt.pem`, plus `.chain.pem` if there is a chain |
+| `fullchain` | `.fullchain.pem`: certificate, then chain         |
+| `combined`  | `.combined.pem`: key, certificate, chain (0600)   |
 
 `--key` accepts an unencrypted PEM key. Convert other keys with
 `openssl pkey -in KEY -out key.pem`.
