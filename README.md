@@ -39,6 +39,17 @@ uv tool install cert-helper --default-index https://<your index>/simple
 Or set `UV_DEFAULT_INDEX` once (for example in your shell profile) and use
 plain `uv tool install cert-helper`.
 
+## Quick start
+
+Run `cert-helper` without a command for a guided wizard. It asks for your
+organisation's details on the first run, then whether to request a new
+certificate (key + CSR) or finish one with the certificate your CA sent.
+Finish offers the keys from earlier runs, newest first. Formats are picked
+from a numbered list; a `p12` password is asked twice, hidden.
+
+Without a terminal (piped or no stdin), `cert-helper` prints help and exits
+with an error; use the commands below in scripts.
+
 ## Configure
 
 The subject fields (country, organisation, …) come from a settings file.
@@ -61,7 +72,8 @@ The settings file is looked up in this order:
 2. `./settings.yaml` in the current directory
 3. the per-user file (`cert-helper --help` shows its path on your system)
 
-If none exists, `request` stops and asks you to run `cert-helper init`.
+If none exists, `request` stops and asks you to run `cert-helper init`; the
+wizard asks the `init` questions itself.
 
 To share your organisation's settings, keep one `settings.yaml` somewhere
 colleagues can reach and point `CERT_HELPER_SETTINGS` at it, or have everyone
@@ -92,7 +104,7 @@ CERT_HELPER_P12_PASSWORD=… cert-helper request -d example.org --sign --format 
 cert-helper request -d example.org --key path/to/example.org.key.pem
 
 # Answer questions instead
-cert-helper interactive
+cert-helper
 ```
 
 Global options (`-o`, `--settings`, `--debug`) go before the command:
