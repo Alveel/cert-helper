@@ -41,10 +41,10 @@ plain `uv tool install cert-helper`.
 
 ## Quick start
 
-Run `cert-helper` without a command for a guided wizard. It asks for your
-organisation's details on the first run, then whether to request a new
-certificate (key + CSR) or finish one with the certificate your CA sent.
-Finish offers the keys from earlier runs, newest first. Formats are picked
+Run `cert-helper` without a command for a guided wizard. It asks whether to
+request a new certificate (key + CSR), finish one with the certificate your
+CA sent, or show the help. On the first run, request and finish first ask
+for your organisation's details. Finish offers the keys from earlier runs, newest first. Formats are picked
 from a numbered list; a `p12` password is asked twice, hidden.
 
 Without a terminal (piped or no stdin), `cert-helper` prints help and exits
