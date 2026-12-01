@@ -677,6 +677,7 @@ def test_wizard_request_new_key_self_signed_p12(env, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "not a valid domain name" in result.output
     assert "send" in result.output and "pick Finish" in result.output
+    assert "secret" not in result.output  # password not echoed
 
     [directory] = run_dirs(env, "example.org")
     assert names(directory) == [
