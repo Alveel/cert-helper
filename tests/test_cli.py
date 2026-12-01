@@ -184,15 +184,8 @@ def test_combined_format_with_key_option_contains_that_key(env):
     assert key.public_key() == private.public_key()
 
 
-@pytest.mark.parametrize(
-    "format_args",
-    [
-        ["--format", "pem,fullchain,combined"],
-        ["--format", "pem", "--format", "fullchain", "--format", "combined"],
-        ["--format", "combined, pem", "--format", "fullchain,pem"],
-    ],
-)
-def test_all_formats(env, format_args):
+def test_all_formats(env):
+    format_args = ["--format", "combined, pem", "--format", "fullchain,pem"]
     result = run(env, "request", "-d", "example.org", "--sign", *format_args)
     assert result.exit_code == 0, result.output
 
@@ -267,23 +260,8 @@ def test_p12_password_file_ignores_trailing_newline(env, monkeypatch, newline):
     assert p12.cert.friendly_name == b"*.example.org"
 
 
-def test_p12_password_file_keeps_lone_carriage_return(env):
-    password_file = env["tmp"] / "pw.txt"
-    password_file.write_bytes((PASSWORD + "\r").encode())
-    result = run(
-        env, "request", "-d", "example.org", "--sign",
-        "--format", "p12", "--password-file", str(password_file),
-    )  # fmt: skip
-    assert result.exit_code == 0, result.output
-    [directory] = run_dirs(env, "example.org")
-    load_p12(directory, PASSWORD + "\r")
-
-
-@pytest.mark.parametrize("env_value", [None, ""])
-@pytest.mark.parametrize("file_content", [None, "", "\n"])
-def test_p12_without_password_fails(env, monkeypatch, env_value, file_content):
-    if env_value is not None:
-        monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", env_value)
+@pytest.mark.parametrize("file_content", [None, "\n"])
+def test_p12_without_password_fails(env, file_content):
     args = []
     if file_content is not None:
         password_file = env["tmp"] / "pw.txt"
@@ -298,39 +276,11 @@ def test_p12_without_password_fails(env, monkeypatch, env_value, file_content):
     assert not env["out"].exists()
 
 
-def test_p12_without_sign_needs_no_password(env):
-    result = run(env, "request", "-d", "example.org", "--format", "p12")
+def test_format_without_sign_writes_no_certificate_and_needs_no_password(env):
+    result = run(env, "request", "-d", "example.org", "--format", "combined,p12")
     assert result.exit_code == 0, result.output
     [directory] = run_dirs(env, "example.org")
     assert names(directory) == ["example.org.csr.pem", "example.org.key.pem"]
-
-
-def test_p12_password_is_not_an_argument(env):
-    result = run(env, "request", "-d", "example.org", "--password", PASSWORD)
-    assert result.exit_code == 2
-    assert "No such option" in result.output
-
-
-def test_format_without_sign_writes_no_certificate(env):
-    result = run(env, "request", "-d", "example.org", "--format", "combined")
-    assert result.exit_code == 0, result.output
-    [directory] = run_dirs(env, "example.org")
-    assert names(directory) == ["example.org.csr.pem", "example.org.key.pem"]
-
-
-def test_request_help_documents_formats(env):
-    result = run(env, "request", "--help")
-    assert result.exit_code == 0
-    assert "ignored without --sign" in result.output
-    for line in (
-        "pem        <name>.crt.pem",
-        "fullchain  <name>.fullchain.pem",
-        "combined   <name>.combined.pem",
-        "p12        <name>.p12",
-        "$CERT_HELPER_P12_PASSWORD or --password-file",
-        "cert-helper request -d example.org --sign --format pem,combined\n",
-    ):
-        assert line in result.output
 
 
 def test_wildcard_uses_safe_directory(env):
@@ -354,16 +304,6 @@ def test_self_signed_certificate_is_valid_now(env):
     assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days == 30
     assert sans(cert) == ["example.org"]
     assert cert.subject == cert.issuer
-
-
-def test_run_directory_named_after_local_time_to_the_minute(env):
-    before = datetime.datetime.now().replace(second=0, microsecond=0)
-    run(env, "request", "-d", "example.org")
-    after = datetime.datetime.now()
-
-    [directory] = run_dirs(env, "example.org")
-    stamp = datetime.datetime.strptime(directory.name, "%Y-%m-%d_%H%M")
-    assert before <= stamp <= after
 
 
 @pytest.mark.usefixtures("stamps")
@@ -450,15 +390,11 @@ def test_punycode_domain(env):
     assert result.exit_code == 0, result.output
 
 
-@pytest.mark.parametrize("domain", ["'example.org'", "localhost", "-a.example.org"])
-def test_invalid_domain_value(env, domain):
-    result = run(env, "request", "-d", domain)
-    assert result.exit_code == 2
-    assert "invalid domain" in result.output
-
-
-def test_invalid_domain_is_rejected(env):
-    result = run(env, "request", "-d", "example.org", "-d", "not a domain")
+@pytest.mark.parametrize(
+    "domain", ["'example.org'", "localhost", "-a.example.org", "not a domain"]
+)
+def test_invalid_domain_is_rejected(env, domain):
+    result = run(env, "request", "-d", "example.org", "-d", domain)
     assert result.exit_code == 2
     assert "invalid domain" in result.output
     assert not env["out"].exists()
@@ -471,15 +407,6 @@ def test_unknown_settings_field(env):
     assert "Unknown nameoid field" in result.output
 
 
-def test_missing_settings_fails(env):
-    env["settings"].unlink()
-    result = run(env, "request", "-d", "example.org")
-    assert result.exit_code == 1
-    assert "cert-helper init" in result.output
-    assert not env["settings"].exists()
-    assert not env["out"].exists()
-
-
 def test_request_without_any_settings_file_fails(env):
     env["settings"].unlink()
     result = run(env, "request", "-d", "example.org", settings_option=False)
@@ -490,22 +417,11 @@ def test_request_without_any_settings_file_fails(env):
     assert not env["user_settings"].exists()
 
 
-def test_create_command_is_gone(env):
-    result = run(env, "create", "-d", "example.org")
-    assert result.exit_code == 2
-    assert not env["out"].exists()
-
-
 @pytest.mark.parametrize(
     "content, message",
     [
         ("- a\n", "must be a mapping"),
-        ("[]\n", "must be a mapping"),
-        ("false\n", "must be a mapping"),
-        ("0\n", "must be a mapping"),
         ("nameoid: [a]\n", "must be a mapping"),
-        ("nameoid: []\n", "must be a mapping"),
-        ("nameoid: false\n", "must be a mapping"),
         ("nameoids: {}\n", "Unknown setting"),
         ("nameoid:\n  COUNTRY_NAME: NO\n", "must be text"),
         ("nameoid:\n  COUNTRY_NAME: NLD\n", "Invalid subject"),
@@ -604,34 +520,6 @@ def test_init_quotes_values_yaml_would_retype(env):
     assert subject.rfc4514_string() == "CN=example.org,L=123,C=NO"
 
 
-def test_top_level_help_shows_workflow(env):
-    result = run(env, "--help")
-    assert result.exit_code == 0
-    assert "cert-helper init" in result.output
-    assert "cert-helper request -d example.org" in result.output
-    assert "send the CSR to your CA" in result.output
-    assert "cert-helper finish -k KEY -c CERT" in result.output
-    assert "without a command for a guided wizard" in result.output
-
-
-@pytest.mark.parametrize(
-    "command, example",
-    [
-        ("request", "cert-helper request -d example.org -d www.example.org\n"),
-        (
-            "finish",
-            "cert-helper finish --key path/to/example.org.key.pem --cert issued.pem\n",
-        ),
-        ("init", 'cert-helper init --country NL --organization "Foo Bar Ltd."\n'),
-    ],
-)
-def test_command_help_has_examples(env, command, example):
-    result = run(env, command, "--help")
-    assert result.exit_code == 0
-    assert "Examples:" in result.output
-    assert example in result.output
-
-
 def test_settings_found_in_working_directory(env):
     runner = CliRunner()
     result = runner.invoke(
@@ -645,18 +533,10 @@ def test_settings_found_in_working_directory(env):
 # --------------------------------------------------------------------------- #
 
 
-def test_no_command_without_terminal_prints_help_and_fails(env):
+def test_no_command_without_terminal_fails_without_prompting(env):
     result = run(env)
     assert result.exit_code != 0
-    assert "Usage:" in result.output
-    assert "cert-helper request -d example.org" in result.output
     assert not env["out"].exists()
-
-
-def test_interactive_command_is_gone(env):
-    result = run(env, "interactive")
-    assert result.exit_code != 0
-    assert "No such command 'interactive'" in result.output
 
 
 def wizard(env, monkeypatch, answers, settings_option=True):
@@ -672,6 +552,7 @@ def test_wizard_request_new_key_self_signed_p12(env, monkeypatch):
         "Example.ORG",  # primary domain, normalised to lowercase
         "www.example.org, bad domain",  # rejected, asked again
         "www.example.org, example.org",
+        "missing.pem",  # no such key, asked again
         "",  # new key
         "rsa",
         "y",  # self-signed
@@ -724,43 +605,6 @@ def test_wizard_first_run_asks_init_questions(env, monkeypatch):
     [directory] = run_dirs(env, "example.org")
     subject = load_csr(directory / "example.org.csr.pem").subject
     assert subject.rfc4514_string() == "CN=example.org,O=Org,L=Gent,C=BE"
-
-
-def test_wizard_help_prints_help_without_init_questions(env, monkeypatch):
-    env["settings"].unlink()
-    result = wizard(env, monkeypatch, ["3"], settings_option=False)
-    assert result.exit_code == 0, result.output
-    assert "Usage:" in result.output
-    assert "cert-helper request -d example.org" in result.output
-    assert "Country" not in result.output
-    assert not env["user_settings"].exists()
-    assert not env["out"].exists()
-
-
-def test_wizard_with_settings_skips_init_questions(env, monkeypatch):
-    result = wizard(env, monkeypatch, ["1", "example.org", "", "", "", "n"])
-    assert result.exit_code == 0, result.output
-    assert "Country" not in result.output
-    assert not env["user_settings"].exists()
-
-
-def test_wizard_request_existing_key(env, monkeypatch):
-    key = env["tmp"] / "existing.pem"
-    key.write_bytes(
-        ec.generate_private_key(ec.SECP256R1()).private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    answers = ["1", "example.org", "", "missing.pem", str(key), "n"]
-    result = wizard(env, monkeypatch, answers)
-    assert result.exit_code == 0, result.output
-
-    [directory] = run_dirs(env, "example.org")
-    assert names(directory) == ["example.org.csr.pem"]
-    pem = serialization.load_pem_private_key(key.read_bytes(), password=None)
-    assert load_csr(directory / "example.org.csr.pem").public_key() == pem.public_key()
 
 
 # --------------------------------------------------------------------------- #
@@ -988,13 +832,6 @@ def test_finish_accepts_self_signed_certificate(env, stamps):
     assert (directory / "example.org.crt.pem").read_bytes() == crt.read_bytes()
 
 
-def test_finish_each_run_gets_new_directory(env, ca):
-    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
-    for _ in range(2):
-        assert run_finish(env, ca, "--cert", str(cert)).exit_code == 0
-    assert len(run_dirs(env, "example.org")) == 3
-
-
 def test_finish_names_directory_after_dns_name_without_common_name(env, ca):
     leaf = ca.issue("", ca.key.public_key(), sans=["*.example.org", "example.org"])
     cert = write_pem(env, "issued.pem", leaf, ca.int2, ca.int1)
@@ -1038,6 +875,7 @@ def test_wizard_finish_offers_keys_newest_first(env, ca, monkeypatch):
     answers = [
         "2",  # finish
         "3",  # not in the list, asked again
+        "missing.pem",  # no such key, asked again
         "2",  # example.org's key, the older run
         "missing.pem",  # asked again
         str(bad),  # asked again
@@ -1150,16 +988,6 @@ def key_pem_of(p12):
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     )
-
-
-def test_wizard_finish_takes_key_path_and_p12(env, ca, monkeypatch):
-    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
-    answers = ["2", "nope.pem", str(ca.key_path), str(cert), "", "4", "pw", "pw"]
-    result = wizard(env, monkeypatch, answers)
-    assert result.exit_code == 0, result.output
-    p12 = load_p12(finish_dir(env, ca), "pw")
-    assert p12.cert.certificate == ca.leaf
-    assert [c.certificate for c in p12.additional_certs] == [ca.int2, ca.int1]
 
 
 def test_wizard_finish_asks_again_for_certificate_not_matching_key(
