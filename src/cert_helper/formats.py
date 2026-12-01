@@ -14,7 +14,13 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 
 PrivateKey = ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey
 
-FORMATS = ("pem", "fullchain", "combined", "p12")
+FORMAT_DESCRIPTIONS = {
+    "pem": "certificate, plus chain, as separate PEM files",
+    "fullchain": "certificate, then chain, in one PEM file",
+    "combined": "key, certificate and chain in one PEM file (owner-only)",
+    "p12": "password-protected PKCS#12 with key, certificate and chain",
+}
+FORMATS = tuple(FORMAT_DESCRIPTIONS)
 DEFAULT_FORMATS = ("pem", "fullchain")
 
 logger = logging.getLogger(__name__)

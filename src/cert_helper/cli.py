@@ -9,6 +9,7 @@ import datetime
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from yaml import YAMLError, safe_dump, safe_load
 from cert_helper.chain import ChainError, build_chain, describe
 from cert_helper.formats import (
     DEFAULT_FORMATS,
+    FORMAT_DESCRIPTIONS,
     FORMATS,
     PrivateKey,
     key_pem,
@@ -36,6 +38,7 @@ OUTPUT_ENV = "CERT_HELPER_OUTPUT"
 DEBUG_ENV = "CERT_HELPER_DEBUG"
 P12_PASSWORD_ENV = "CERT_HELPER_P12_PASSWORD"
 SETTINGS_FILE_NAME = "settings.yaml"
+KEY_SUFFIX = ".key.pem"
 KEY_TYPES = ("ec", "rsa")
 DEFAULT_KEY_TYPE = "ec"
 DEFAULT_VALIDITY = 365
@@ -316,18 +319,19 @@ def issue(
     validity: int | None,
     formats: tuple[str, ...] = DEFAULT_FORMATS,
     p12_password: bytes | None = None,
-) -> None:
+) -> Path:
     """Write a CSR to a new run directory, plus the key if ``new_key``.
 
     With ``validity`` (days), also write a self-signed certificate in
-    ``formats``. The CSR and certificate are also printed.
+    ``formats``. The CSR and certificate are also printed. Returns the run
+    directory.
     """
     subject = build_subject(nameoid, domains[0])
     name = safe_name(domains[0])
     directory = make_run_directory(output_dir, name)
 
     if new_key:
-        write_new(directory / f"{name}.key.pem", key_pem(key), mode=0o600)
+        write_new(directory / f"{name}{KEY_SUFFIX}", key_pem(key), mode=0o600)
 
     csr_pem = build_csr(key, subject, domains).public_bytes(serialization.Encoding.PEM)
     write_new(directory / f"{name}.csr.pem", csr_pem)
@@ -345,6 +349,7 @@ def issue(
             password=p12_password,
         )
         click.echo(cert.public_bytes(serialization.Encoding.PEM).decode(), nl=False)
+    return directory
 
 
 # --------------------------------------------------------------------------- #
@@ -406,7 +411,14 @@ def _p12_password_or_fail(password_file: Path | None) -> bytes:
     return password
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+def stdin_is_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+@click.group(
+    invoke_without_command=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.option(
     "--settings",
     "settings_path",
@@ -445,10 +457,19 @@ def cli(ctx: click.Context, settings_path: Path | None, output_dir: Path, debug:
       3. cert-helper finish -k KEY -c CERT    write the certificate your CA sent
                                               in the formats your server needs
 
-    Run 'cert-helper COMMAND --help' for details and examples.
+    Run 'cert-helper' without a command for a guided wizard that asks
+    questions instead. Run 'cert-helper COMMAND --help' for details and
+    examples.
     """
     configure_logging(debug)
-    ctx.obj = AppContext(settings_path=settings_path, output_dir=output_dir)
+    app = AppContext(settings_path=settings_path, output_dir=output_dir)
+    ctx.obj = app
+    if ctx.invoked_subcommand is not None:
+        return
+    if not stdin_is_terminal():
+        click.echo(ctx.get_help())
+        ctx.exit(2)
+    wizard(app)
 
 
 class SubjectField(click.ParamType):
@@ -515,8 +536,14 @@ def init(app: AppContext, force: bool, **fields: str | None):
         )
     if all(v is None for v in fields.values()):
         fields = prompt_subject()
+    save_settings(target, fields)
+    click.echo(f"Next: {APP_NAME} request -d DOMAIN", err=True)
+
+
+def save_settings(target: Path, fields: dict[str, str | None]) -> None:
+    """Save the non-empty subject ``fields`` to ``target``."""
     write_settings(target, {k: v for k, v in fields.items() if v})
-    click.echo(f"Saved {target}. Next: {APP_NAME} request -d DOMAIN", err=True)
+    click.echo(f"Saved {target}.", err=True)
 
 
 @cli.command()
@@ -694,6 +721,18 @@ def finish(
     password = _p12_password_or_fail(password_file) if "p12" in formats else None
     key = load_key(key_path)
     certs = [c for path in (cert_path, *chain_paths) for c in load_certificates(path)]
+    write_issued(app.output_dir, key, certs, formats, password)
+
+
+def write_issued(
+    output_dir: Path,
+    key: PrivateKey,
+    certs: list[x509.Certificate],
+    formats: tuple[str, ...],
+    password: bytes | None,
+) -> Path:
+    """Write the certificate in ``certs`` matching ``key``, with its chain from
+    the others, in ``formats`` to a new run directory, and return it."""
     try:
         chain = build_chain(key.public_key(), certs)
     except ChainError as err:
@@ -702,7 +741,7 @@ def finish(
         logger.info("Leaving out root certificate %s", describe(chain.root))
     domain = certificate_domain(chain.leaf)
     name = safe_name(domain)
-    directory = make_run_directory(app.output_dir, name)
+    directory = make_run_directory(output_dir, name)
     write_formats(
         directory,
         name,
@@ -713,18 +752,130 @@ def finish(
         friendly_name=domain,
         password=password,
     )
+    return directory
 
 
-def _prompt_domain(text: str, required: bool) -> str:
-    """Ask for a domain until it is valid; empty is allowed unless ``required``."""
-    default = None if required else ""
-    while True:
-        value = normalise_domain(
-            click.prompt(text, type=str, default=default, show_default=False, err=True)
-        )
-        if (not value and not required) or validate_dnsname(value):
+# --------------------------------------------------------------------------- #
+# Wizard: `cert-helper` without a command. It only collects answers and calls
+# the same code as `request` and `finish`.
+# --------------------------------------------------------------------------- #
+
+
+class Domains(click.ParamType):
+    """Comma-separated domain names, normalised; empty gives []."""
+
+    name = "domains"
+
+    def __init__(self, single: bool = False):
+        self.single = single
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, list):
             return value
-        click.echo(f"{value} is not a valid domain name.", err=True)
+        domains = [normalise_domain(v) for v in value.split(",") if v.strip()]
+        invalid = [d for d in domains if not validate_dnsname(d)]
+        if invalid:
+            self.fail(f"not a valid domain name: {', '.join(invalid)}", param, ctx)
+        if self.single and len(domains) != 1:
+            self.fail("enter one domain; extra domains come next", param, ctx)
+        return unique(domains)
+
+
+class Formats(click.ParamType):
+    """Comma-separated format numbers (from the list shown) or names."""
+
+    name = "formats"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, tuple):
+            return value
+        formats = []
+        for token in (t.strip() for t in value.split(",") if t.strip()):
+            if token.isdigit() and 1 <= int(token) <= len(FORMATS):
+                formats.append(FORMATS[int(token) - 1])
+            elif token in FORMATS:
+                formats.append(token)
+            else:
+                self.fail(f"unknown format {token!r}", param, ctx)
+        if not formats:
+            self.fail("choose at least one format", param, ctx)
+        return tuple(unique(formats))
+
+
+class Certificates(click.ParamType):
+    """Comma-separated PEM files, loaded; empty gives []."""
+
+    name = "files"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, list):
+            return value
+        try:
+            return [
+                cert
+                for path in value.split(",")
+                if path.strip()
+                for cert in load_certificates(Path(path.strip()))
+            ]
+        except click.ClickException as err:
+            self.fail(err.format_message(), param, ctx)
+
+
+def _prompt_menu(title: str, items: list[str], **kwargs):
+    """Show ``items`` numbered under ``title``; return the prompt's answer."""
+    click.echo(title, err=True)
+    for number, item in enumerate(items, 1):
+        click.echo(f"  {number}. {item}", err=True)
+    return click.prompt(err=True, **kwargs)
+
+
+def _prompt_formats() -> tuple[str, ...]:
+    items = [f"{f:<10} {FORMAT_DESCRIPTIONS[f]}" for f in FORMATS]
+    return _prompt_menu(
+        "Output formats:",
+        items,
+        text="Formats (numbers or names, comma-separated)",
+        type=Formats(),
+        default=",".join(DEFAULT_FORMATS),
+    )
+
+
+def _prompt_p12_password(formats: tuple[str, ...]) -> bytes | None:
+    if "p12" not in formats:
+        return None
+    return click.prompt(
+        "p12 password", hide_input=True, confirmation_prompt=True, err=True
+    ).encode()
+
+
+def _run_keys(output_dir: Path) -> list[Path]:
+    """Keys written by earlier runs, newest run first."""
+    keys = output_dir.glob(f"*/*/*{KEY_SUFFIX}")
+    return sorted(keys, key=lambda p: p.parent.name, reverse=True)
+
+
+def _prompt_run_key(output_dir: Path) -> PrivateKey:
+    """Ask for a key from earlier runs by number, or for a key file."""
+    keys = _run_keys(output_dir)
+    while True:
+        if keys:
+            answer = _prompt_menu(
+                "Keys from earlier runs, newest first:",
+                [str(k) for k in keys],
+                text="Key (number, or path to a key file)",
+                default="1",
+            )
+        else:
+            answer = click.prompt("Key file", err=True)
+        if answer.isdigit() and keys:
+            if not 1 <= int(answer) <= len(keys):
+                click.echo(f"Choose a number from 1 to {len(keys)}.", err=True)
+                continue
+            answer = keys[int(answer) - 1]
+        try:
+            return load_key(Path(answer))
+        except click.ClickException as err:
+            click.echo(err.format_message(), err=True)
 
 
 def _prompt_key() -> PrivateKey | None:
@@ -741,15 +892,69 @@ def _prompt_key() -> PrivateKey | None:
     return None
 
 
-@cli.command()
-@click.pass_obj
-def interactive(app: AppContext):
-    """Create a key and CSR by answering questions."""
-    nameoid = load_settings(app.settings_path)
+def wizard(app: AppContext) -> None:
+    """Ask what to do, then request or finish a certificate.
 
-    domains = [_prompt_domain("Primary domain (common name)", required=True)]
-    while extra := _prompt_domain("Additional domain (empty to finish)", False):
-        domains.append(extra)
+    Without a settings file, first asks the `init` questions and saves them.
+    """
+    settings = find_settings(app.settings_path)
+    if settings is None or not settings.is_file():
+        save_settings(app.settings_path or user_settings_path(), prompt_subject())
+    choice = _prompt_menu(
+        "What do you want to do?",
+        [
+            "Request a new certificate (key + CSR)",
+            "Finish: use the certificate my CA sent me",
+        ],
+        text="Choice",
+        type=click.IntRange(1, 2),
+        default=1,
+    )
+    if choice == 1:
+        _wizard_request(app)
+    else:
+        _wizard_finish(app)
+
+
+def _wizard_finish(app: AppContext) -> None:
+    while True:
+        key = _prompt_run_key(app.output_dir)
+        certs = click.prompt(
+            "Certificate file from your CA", type=Certificates(), err=True
+        )
+        certs += click.prompt(
+            "Chain files, comma-separated (empty for none)",
+            type=Certificates(),
+            default="",
+            show_default=False,
+            err=True,
+        )
+        try:
+            build_chain(key.public_key(), certs)
+            break
+        except ChainError as err:
+            click.echo(f"{err} Check the key and certificate.", err=True)
+    formats = _prompt_formats()
+    password = _prompt_p12_password(formats)
+    directory = write_issued(app.output_dir, key, certs, formats, password)
+    click.echo(f"Next: install the files in {directory} on your server.", err=True)
+
+
+def _wizard_request(app: AppContext) -> None:
+    nameoid = load_settings(app.settings_path)
+    domains = click.prompt(
+        "Primary domain (common name)", type=Domains(single=True), err=True
+    )
+    domains = unique(
+        domains
+        + click.prompt(
+            "Extra domains, comma-separated (empty for none)",
+            type=Domains(),
+            default="",
+            show_default=False,
+            err=True,
+        )
+    )
 
     key = _prompt_key()
     new_key = key is None
@@ -762,6 +967,8 @@ def interactive(app: AppContext):
         )
         key = generate_key(key_type)
     validity = None
+    formats = DEFAULT_FORMATS
+    password = None
     if click.confirm("Also create a self-signed certificate?", default=False, err=True):
         validity = click.prompt(
             "Validity in days",
@@ -769,12 +976,21 @@ def interactive(app: AppContext):
             default=DEFAULT_VALIDITY,
             err=True,
         )
+        formats = _prompt_formats()
+        password = _prompt_p12_password(formats)
 
-    issue(
+    directory = issue(
         output_dir=app.output_dir,
         nameoid=nameoid,
-        domains=unique(domains),
+        domains=domains,
         key=key,
         new_key=new_key,
         validity=validity,
+        formats=formats,
+        p12_password=password,
+    )
+    click.echo(
+        f"Next: send the CSR in {directory} to your CA, "
+        f"then run {APP_NAME} again and pick Finish.",
+        err=True,
     )

@@ -601,6 +601,7 @@ def test_top_level_help_shows_workflow(env):
     assert "cert-helper request -d example.org" in result.output
     assert "send the CSR to your CA" in result.output
     assert "cert-helper finish -k KEY -c CERT" in result.output
+    assert "without a command for a guided wizard" in result.output
 
 
 @pytest.mark.parametrize(
@@ -629,30 +630,100 @@ def test_settings_found_in_working_directory(env):
     assert result.exit_code == 0, result.output
 
 
-def test_interactive_new_key(env):
+# --------------------------------------------------------------------------- #
+# Wizard: `cert-helper` without a command
+# --------------------------------------------------------------------------- #
+
+
+def test_no_command_without_terminal_prints_help_and_fails(env):
+    result = run(env)
+    assert result.exit_code != 0
+    assert "Usage:" in result.output
+    assert "cert-helper request -d example.org" in result.output
+    assert not env["out"].exists()
+
+
+def test_interactive_command_is_gone(env):
+    result = run(env, "interactive")
+    assert result.exit_code != 0
+    assert "No such command 'interactive'" in result.output
+
+
+def wizard(env, monkeypatch, answers, settings_option=True):
+    monkeypatch.setattr(cli_module, "stdin_is_terminal", lambda: True)
+    return run(env, input="\n".join(answers) + "\n", settings_option=settings_option)
+
+
+def test_wizard_request_new_key_self_signed_p12(env, monkeypatch):
     answers = [
+        "3",  # not a choice, asked again
+        "1",  # request
         "''",  # not a domain, asked again
         "Example.ORG",  # primary domain, normalised to lowercase
-        "bad domain",  # rejected, asked again
-        "www.example.org",
-        "",  # done with extra domains
+        "www.example.org, bad domain",  # rejected, asked again
+        "www.example.org, example.org",
         "",  # new key
         "rsa",
         "y",  # self-signed
         "10",
+        "5",  # unknown format number, asked again
+        "1,4",  # pem, p12
+        "secret",
+        "other",  # mismatch, asked again
+        "secret",
+        "secret",
     ]
-    result = run(env, "interactive", input="\n".join(answers) + "\n")
+    result = wizard(env, monkeypatch, answers)
     assert result.exit_code == 0, result.output
     assert "not a valid domain name" in result.output
+    assert "send" in result.output and "pick Finish" in result.output
+    assert "secret" not in result.output  # password not echoed
 
     [directory] = run_dirs(env, "example.org")
-    key, csr, crt = files(directory)
-    assert key.exists() and crt.exists()
-    assert isinstance(load_csr(csr).public_key(), rsa.RSAPublicKey)
-    assert sans(load_csr(csr)) == ["example.org", "www.example.org"]
+    assert names(directory) == [
+        "example.org.crt.pem",
+        "example.org.csr.pem",
+        "example.org.key.pem",
+        "example.org.p12",
+    ]
+    csr = load_csr(directory / "example.org.csr.pem")
+    assert isinstance(csr.public_key(), rsa.RSAPublicKey)
+    assert sans(csr) == ["example.org", "www.example.org"]
+    crt = x509.load_pem_x509_certificate(
+        (directory / "example.org.crt.pem").read_bytes()
+    )
+    assert crt.not_valid_after_utc - crt.not_valid_before_utc == datetime.timedelta(
+        days=10
+    )
+    assert load_p12(directory, "secret").cert.certificate == crt
 
 
-def test_interactive_existing_key(env):
+def test_wizard_first_run_asks_init_questions(env, monkeypatch):
+    env["settings"].unlink()
+    init_answers = ["BE", "", "Gent", "Org", ""]
+    answers = [*init_answers, "1", "example.org", "", "", "", "n"]
+    result = wizard(env, monkeypatch, answers, settings_option=False)
+    assert result.exit_code == 0, result.output
+    assert safe_load(env["user_settings"].read_text()) == {
+        "nameoid": {
+            "COUNTRY_NAME": "BE",
+            "LOCALITY_NAME": "Gent",
+            "ORGANIZATION_NAME": "Org",
+        }
+    }
+    [directory] = run_dirs(env, "example.org")
+    subject = load_csr(directory / "example.org.csr.pem").subject
+    assert subject.rfc4514_string() == "CN=example.org,O=Org,L=Gent,C=BE"
+
+
+def test_wizard_with_settings_skips_init_questions(env, monkeypatch):
+    result = wizard(env, monkeypatch, ["1", "example.org", "", "", "", "n"])
+    assert result.exit_code == 0, result.output
+    assert "Country" not in result.output
+    assert not env["user_settings"].exists()
+
+
+def test_wizard_request_existing_key(env, monkeypatch):
     key = env["tmp"] / "existing.pem"
     key.write_bytes(
         ec.generate_private_key(ec.SECP256R1()).private_bytes(
@@ -661,15 +732,14 @@ def test_interactive_existing_key(env):
             serialization.NoEncryption(),
         )
     )
-    answers = ["example.org", "", "missing.pem", str(key), "n"]
-    result = run(env, "interactive", input="\n".join(answers) + "\n")
+    answers = ["1", "example.org", "", "missing.pem", str(key), "n"]
+    result = wizard(env, monkeypatch, answers)
     assert result.exit_code == 0, result.output
 
     [directory] = run_dirs(env, "example.org")
-    new_key, csr, _ = files(directory)
-    assert not new_key.exists()
+    assert names(directory) == ["example.org.csr.pem"]
     pem = serialization.load_pem_private_key(key.read_bytes(), password=None)
-    assert load_csr(csr).public_key() == pem.public_key()
+    assert load_csr(directory / "example.org.csr.pem").public_key() == pem.public_key()
 
 
 # --------------------------------------------------------------------------- #
@@ -930,3 +1000,154 @@ def test_finish_rejects_non_pem_certificate(env, ca, content):
     result = run_finish(env, ca, "--cert", str(cert))
     assert result.exit_code == 1
     assert "as PEM certificate(s)" in result.output
+
+
+# --------------------------------------------------------------------------- #
+# Wizard: finish, and wizard vs. flags
+# --------------------------------------------------------------------------- #
+
+
+def test_wizard_finish_offers_keys_newest_first(env, ca, monkeypatch):
+    result = run(env, "request", "-d", "other.org")
+    assert result.exit_code == 0, result.output
+    [other_key] = (env["out"] / "other.org").glob("*/other.org.key.pem")
+    cert = write_pem(env, "issued.pem", ca.leaf)
+    chain = write_pem(env, "chain.pem", ca.int1, ca.int2)
+    bad = write_pem(env, "bad.pem")  # no certificates in it
+    answers = [
+        "2",  # finish
+        "3",  # not in the list, asked again
+        "2",  # example.org's key, the older run
+        "missing.pem",  # asked again
+        str(bad),  # asked again
+        str(cert),
+        f"{chain}, missing.pem",  # asked again
+        str(chain),
+        "fullchain,9",  # unknown format number, asked again
+        "fullchain,combined",
+    ]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+    assert result.output.index(str(other_key)) < result.output.index(str(ca.key_path))
+
+    directory = finish_dir(env, ca)
+    assert names(directory) == [
+        "example.org.combined.pem",
+        "example.org.fullchain.pem",
+    ]
+    assert certs_in(directory / "example.org.fullchain.pem") == [
+        ca.leaf,
+        ca.int2,
+        ca.int1,
+    ]
+    assert str(directory) in result.output
+
+
+def contents(directory):
+    return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+
+def test_wizard_request_matches_flags(env, stamps, monkeypatch):
+    # RSA PKCS#1 v1.5 signatures are deterministic, so the CSRs are identical.
+    key = env["tmp"] / "rsa.pem"
+    key.write_bytes(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    flags = run(
+        env, "request", "-d", "example.org", "-d", "www.example.org", "-k", str(key)
+    )
+    assert flags.exit_code == 0, flags.output
+    answers = ["1", "example.org", "www.example.org", str(key), "n"]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+
+    by_flags, by_wizard = run_dirs(env, "example.org")
+    assert contents(by_wizard) == contents(by_flags)
+
+
+def test_wizard_self_signed_matches_flags(env, stamps, monkeypatch):
+    # Serial numbers and signatures differ, so compare what the files hold.
+    flags = run(
+        env, "request", "-d", "example.org", "--sign", "-v", "30", "--format", "pem"
+    )
+    assert flags.exit_code == 0, flags.output
+    answers = ["1", "example.org", "", "", "", "y", "30", "pem"]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+
+    by_flags, by_wizard = run_dirs(env, "example.org")
+    assert names(by_wizard) == names(by_flags)
+    flag_crt, wizard_crt = (
+        x509.load_pem_x509_certificate((d / "example.org.crt.pem").read_bytes())
+        for d in (by_flags, by_wizard)
+    )
+    assert wizard_crt.subject == flag_crt.subject
+    assert sans(wizard_crt) == sans(flag_crt)
+    assert (
+        wizard_crt.not_valid_after_utc - wizard_crt.not_valid_before_utc
+        == flag_crt.not_valid_after_utc - flag_crt.not_valid_before_utc
+    )
+
+
+def test_wizard_finish_matches_flags(env, ca, monkeypatch):
+    monkeypatch.setenv("CERT_HELPER_P12_PASSWORD", "pw")
+    cert = write_pem(env, "issued.pem", ca.leaf)
+    chain = write_pem(env, "chain.pem", ca.int1, ca.int2)
+    flags = run_finish(
+        env,
+        ca,
+        "--cert",
+        str(cert),
+        "--chain",
+        str(chain),
+        "--format",
+        "pem,fullchain,combined,p12",
+    )
+    assert flags.exit_code == 0, flags.output
+    answers = ["2", "1", str(cert), str(chain), "1,2,3,4", "pw", "pw"]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+
+    _, by_flags, by_wizard = run_dirs(env, "example.org")
+    flag_files, wizard_files = contents(by_flags), contents(by_wizard)
+    # p12 is encrypted with a random salt; compare what it holds.
+    flag_p12, wizard_p12 = load_p12(by_flags, "pw"), load_p12(by_wizard, "pw")
+    assert wizard_p12.cert == flag_p12.cert
+    assert wizard_p12.additional_certs == flag_p12.additional_certs
+    assert key_pem_of(wizard_p12) == key_pem_of(flag_p12)
+    del flag_files["example.org.p12"], wizard_files["example.org.p12"]
+    assert wizard_files == flag_files
+
+
+def key_pem_of(p12):
+    return p12.key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def test_wizard_finish_takes_key_path_and_p12(env, ca, monkeypatch):
+    cert = write_pem(env, "issued.pem", ca.leaf, ca.int2, ca.int1)
+    answers = ["2", "nope.pem", str(ca.key_path), str(cert), "", "4", "pw", "pw"]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+    p12 = load_p12(finish_dir(env, ca), "pw")
+    assert p12.cert.certificate == ca.leaf
+    assert [c.certificate for c in p12.additional_certs] == [ca.int2, ca.int1]
+
+
+def test_wizard_finish_asks_again_for_certificate_not_matching_key(
+    env, ca, monkeypatch
+):
+    other = write_pem(env, "other.pem", ca.issue("example.org", new_key().public_key()))
+    cert = write_pem(env, "issued.pem", ca.leaf)
+    answers = ["2", "1", str(other), "", "1", str(cert), "", ""]
+    result = wizard(env, monkeypatch, answers)
+    assert result.exit_code == 0, result.output
+    assert "No certificate matches the private key." in result.output
+    assert certs_in(finish_dir(env, ca) / "example.org.crt.pem") == [ca.leaf]
