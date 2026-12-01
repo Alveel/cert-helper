@@ -203,18 +203,20 @@ def safe_name(common_name: str) -> str:
     return common_name.replace("*", "wildcard")
 
 
-def utc_stamp() -> str:
-    """Current UTC time as a sortable, filename-safe stamp."""
-    return datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+def run_stamp() -> str:
+    """Current local time to the minute as a sortable, filename-safe stamp."""
+    return datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
 
 
 def make_run_directory(output_dir: Path, name: str) -> Path:
-    """Create and return ``output_dir/<name>/<UTC stamp>``."""
-    path = output_dir / name / utc_stamp()
+    """Create and return ``output_dir/<name>/<run stamp>``."""
+    path = output_dir / name / run_stamp()
     try:
         path.mkdir(parents=True)
     except FileExistsError as err:
-        raise click.ClickException(f"{path} already exists. Try again.") from err
+        raise click.ClickException(
+            f"{path} already exists. Please wait a minute and try again."
+        ) from err
     return path
 
 
@@ -609,7 +611,7 @@ def request(
     """Create a private key and CSR to send to your CA.
 
     The first domain is the common name. Each run writes to a new directory
-    OUTPUT_DIR/<domain>/<UTC time>/. With --sign, also create a self-signed
+    OUTPUT_DIR/<domain>/<local time>/. With --sign, also create a self-signed
     certificate for testing, in each --format:
 
     \b
@@ -700,7 +702,7 @@ def finish(
 
     The certificate is the one in --cert or --chain that matches --key; the
     others must form its chain, in any order. A self-signed root is left out.
-    Each run writes to a new directory OUTPUT_DIR/<domain>/<UTC time>/, named
+    Each run writes to a new directory OUTPUT_DIR/<domain>/<local time>/, named
     after the certificate's common name (or first DNS name if it has none).
     The key is not copied there. Formats:
 

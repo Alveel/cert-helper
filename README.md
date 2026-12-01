@@ -112,10 +112,11 @@ Global options (`-o`, `--settings`, `--debug`) go before the command:
 
 The CSR (and certificate) are printed to stdout. Each run writes to a new
 directory under `./out/` (change with `-o DIR` or `$CERT_HELPER_OUTPUT`),
-named after the UTC time:
+named after the local time to the minute (two runs for the same domain in
+one minute: wait a minute and try again):
 
 ```text
-out/example.org/20261130T142501Z/
+out/example.org/2026-11-30_1425/
 ├── example.org.key.pem         # private key (mode 0600), not written with --key
 ├── example.org.csr.pem         # send this to your CA
 ├── example.org.crt.pem         # with --sign, format pem

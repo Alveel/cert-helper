@@ -50,7 +50,7 @@ def stamps(monkeypatch):
     """Distinct run directory names for runs within the same second."""
     count = itertools.count()
     monkeypatch.setattr(
-        cli_module, "utc_stamp", lambda: f"20260101T0000{next(count):02d}Z"
+        cli_module, "run_stamp", lambda: f"2026-01-01_00{next(count):02d}"
     )
 
 
@@ -88,7 +88,6 @@ def test_request_writes_key_and_csr(env):
     assert result.exit_code == 0, result.output
 
     [directory] = run_dirs(env, "example.org")
-    assert re.fullmatch(r"\d{8}T\d{6}Z", directory.name)
     key, csr, crt = files(directory)
     assert stat.S_IMODE(key.stat().st_mode) == 0o600
     assert not crt.exists()
@@ -357,6 +356,16 @@ def test_self_signed_certificate_is_valid_now(env):
     assert cert.subject == cert.issuer
 
 
+def test_run_directory_named_after_local_time_to_the_minute(env):
+    before = datetime.datetime.now().replace(second=0, microsecond=0)
+    run(env, "request", "-d", "example.org")
+    after = datetime.datetime.now()
+
+    [directory] = run_dirs(env, "example.org")
+    stamp = datetime.datetime.strptime(directory.name, "%Y-%m-%d_%H%M")
+    assert before <= stamp <= after
+
+
 @pytest.mark.usefixtures("stamps")
 def test_each_run_gets_new_directory_and_key(env):
     run(env, "request", "-d", "example.org")
@@ -367,14 +376,15 @@ def test_each_run_gets_new_directory_and_key(env):
 
 
 def test_existing_run_directory_fails(env, monkeypatch):
-    monkeypatch.setattr(cli_module, "utc_stamp", lambda: "20260101T000000Z")
+    monkeypatch.setattr(cli_module, "run_stamp", lambda: "2026-01-01_0000")
     run(env, "request", "-d", "example.org")
-    key, csr, _ = files(env["out"] / "example.org" / "20260101T000000Z")
+    key, csr, _ = files(env["out"] / "example.org" / "2026-01-01_0000")
     before = key.read_bytes(), csr.read_bytes()
 
     result = run(env, "request", "-d", "example.org")
     assert result.exit_code == 1
     assert "already exists" in result.output
+    assert "wait a minute" in result.output
     assert (key.read_bytes(), csr.read_bytes()) == before
 
 
