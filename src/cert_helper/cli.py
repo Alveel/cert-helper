@@ -469,7 +469,7 @@ def cli(ctx: click.Context, settings_path: Path | None, output_dir: Path, debug:
     if not stdin_is_terminal():
         click.echo(ctx.get_help())
         ctx.exit(2)
-    wizard(app)
+    wizard(ctx)
 
 
 class SubjectField(click.ParamType):
@@ -892,24 +892,30 @@ def _prompt_key() -> PrivateKey | None:
     return None
 
 
-def wizard(app: AppContext) -> None:
-    """Ask what to do, then request or finish a certificate.
+def wizard(ctx: click.Context) -> None:
+    """Ask what to do, then request or finish a certificate, or show help.
 
-    Without a settings file, first asks the `init` questions and saves them.
+    Without a settings file, request and finish first ask the `init`
+    questions and save the answers.
     """
-    settings = find_settings(app.settings_path)
-    if settings is None or not settings.is_file():
-        save_settings(app.settings_path or user_settings_path(), prompt_subject())
+    app: AppContext = ctx.obj
     choice = _prompt_menu(
         "What do you want to do?",
         [
             "Request a new certificate (key + CSR)",
             "Finish: use the certificate my CA sent me",
+            "Show help: all commands and options",
         ],
         text="Choice",
-        type=click.IntRange(1, 2),
+        type=click.IntRange(1, 3),
         default=1,
     )
+    if choice == 3:
+        click.echo(ctx.get_help())
+        return
+    settings = find_settings(app.settings_path)
+    if settings is None or not settings.is_file():
+        save_settings(app.settings_path or user_settings_path(), prompt_subject())
     if choice == 1:
         _wizard_request(app)
     else:

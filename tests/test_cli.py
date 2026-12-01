@@ -656,7 +656,7 @@ def wizard(env, monkeypatch, answers, settings_option=True):
 
 def test_wizard_request_new_key_self_signed_p12(env, monkeypatch):
     answers = [
-        "3",  # not a choice, asked again
+        "4",  # not a choice, asked again
         "1",  # request
         "''",  # not a domain, asked again
         "Example.ORG",  # primary domain, normalised to lowercase
@@ -701,7 +701,7 @@ def test_wizard_request_new_key_self_signed_p12(env, monkeypatch):
 def test_wizard_first_run_asks_init_questions(env, monkeypatch):
     env["settings"].unlink()
     init_answers = ["BE", "", "Gent", "Org", ""]
-    answers = [*init_answers, "1", "example.org", "", "", "", "n"]
+    answers = ["1", *init_answers, "example.org", "", "", "", "n"]
     result = wizard(env, monkeypatch, answers, settings_option=False)
     assert result.exit_code == 0, result.output
     assert safe_load(env["user_settings"].read_text()) == {
@@ -714,6 +714,17 @@ def test_wizard_first_run_asks_init_questions(env, monkeypatch):
     [directory] = run_dirs(env, "example.org")
     subject = load_csr(directory / "example.org.csr.pem").subject
     assert subject.rfc4514_string() == "CN=example.org,O=Org,L=Gent,C=BE"
+
+
+def test_wizard_help_prints_help_without_init_questions(env, monkeypatch):
+    env["settings"].unlink()
+    result = wizard(env, monkeypatch, ["3"], settings_option=False)
+    assert result.exit_code == 0, result.output
+    assert "Usage:" in result.output
+    assert "cert-helper request -d example.org" in result.output
+    assert "Country" not in result.output
+    assert not env["user_settings"].exists()
+    assert not env["out"].exists()
 
 
 def test_wizard_with_settings_skips_init_questions(env, monkeypatch):
