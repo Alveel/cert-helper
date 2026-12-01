@@ -9,6 +9,7 @@ __pycache__/
 .uv-cache/
 .ci-uv/
 .pytest_cache/
+.coverage
 .ruff_cache/
 build/
 dist/
