@@ -4,18 +4,22 @@ A small CLI to create private keys, certificate signing requests (CSRs) and,
 optionally, self-signed certificates, and to turn the certificate your CA
 sends back into the files your server needs.
 
-- Key types: EC (P-256, default) and RSA (4096 bit).
-- Wildcard domains are supported (`*.example.org` is stored as `wildcard.example.org`).
-- Every run writes a new directory; existing files are never overwritten.
+The goal is to provide a simple tool that can
+- (a) standardise certificate and certificate signing request generation and
+- (b) to make it more accessible than most tooling and guides.
+
+- Supported key types are EC (P-256, default) and RSA (4096 bit).
 
 Built on [cryptography], [click] and [PyYAML].
 
 ## Install
 
-Requires Python 3.13+ and [uv].
+Requires [uv] (which fetches Python 3.13+ if needed), or Python 3.13 with
+[pipx].
 
 ```shell
 uv tool install git+https://github.com/Alveel/cert-helper.git
+pipx install git+https://github.com/Alveel/cert-helper.git
 ```
 
 This puts `cert-helper` on your `PATH`. Upgrade later with
@@ -205,3 +209,4 @@ index; it is configured entirely through CI/CD variables, listed at the top of
 [click]: https://click.palletsprojects.com/
 [PyYAML]: https://pyyaml.org/
 [uv]: https://docs.astral.sh/uv/
+[pipx]: https://pipx.pypa.io/stable/
