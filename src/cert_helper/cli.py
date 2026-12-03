@@ -228,7 +228,7 @@ def make_run_directory(output_dir: Path, name: str) -> Path:
 def generate_key(key_type: str) -> PrivateKey:
     """Generate a new private key of the given type."""
     if key_type == "ec":
-        return ec.generate_private_key(ec.SECP256R1())
+        return ec.generate_private_key(ec.SECP384R1())
     if key_type == "rsa":
         return rsa.generate_private_key(public_exponent=65537, key_size=RSA_KEY_SIZE)
     raise ValueError(f"Unknown key type {key_type!r}")
@@ -278,6 +278,17 @@ def certificate_domain(cert: x509.Certificate) -> str:
     return domain
 
 
+def signature_hash(key: PrivateKey) -> hashes.HashAlgorithm:
+    """The hash that matches the key: SHA-384 for P-384, SHA-512 for P-521,
+    else SHA-256."""
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        if key.curve.key_size >= 521:
+            return hashes.SHA512()
+        if key.curve.key_size >= 384:
+            return hashes.SHA384()
+    return hashes.SHA256()
+
+
 def _san(domains: list[str]) -> x509.SubjectAlternativeName:
     return x509.SubjectAlternativeName([x509.DNSName(d) for d in domains])
 
@@ -289,7 +300,7 @@ def build_csr(
         x509.CertificateSigningRequestBuilder()
         .subject_name(subject)
         .add_extension(_san(domains), critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, signature_hash(key))
     )
 
 
@@ -307,7 +318,7 @@ def build_certificate(
         .not_valid_after(now + datetime.timedelta(days=validity))
         .add_extension(_san(domains), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
+        .sign(key, signature_hash(key))
     )
 
 

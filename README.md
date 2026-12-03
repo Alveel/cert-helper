@@ -8,7 +8,8 @@ The goal is to provide a simple tool that can
 - (a) standardise certificate and certificate signing request generation and
 - (b) to make it more accessible than most tooling and guides.
 
-- Supported key types are EC (P-256, default) and RSA (4096 bit).
+- Supported key types are EC (P-384 with SHA-384, default) and RSA (4096 bit
+  with SHA-256).
 
 Built on [cryptography], [click] and [PyYAML].
 

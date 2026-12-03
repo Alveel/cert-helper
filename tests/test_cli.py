@@ -94,7 +94,8 @@ def test_request_writes_key_and_csr(env):
     assert "BEGIN CERTIFICATE REQUEST" in result.stdout
 
     req = load_csr(csr)
-    assert isinstance(req.public_key(), ec.EllipticCurvePublicKey)
+    assert isinstance(req.public_key().curve, ec.SECP384R1)
+    assert isinstance(req.signature_hash_algorithm, hashes.SHA384)
     assert sans(req) == ["example.org", "www.example.org"]
     subject = req.subject
     assert subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == (
@@ -304,6 +305,7 @@ def test_self_signed_certificate_is_valid_now(env):
     assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days == 30
     assert sans(cert) == ["example.org"]
     assert cert.subject == cert.issuer
+    assert isinstance(cert.signature_hash_algorithm, hashes.SHA384)
 
 
 @pytest.mark.usefixtures("stamps")
@@ -374,7 +376,9 @@ def test_rsa_key(env):
     assert result.exit_code == 0, result.output
     [directory] = run_dirs(env, "example.org")
     _, csr, _ = files(directory)
-    assert isinstance(load_csr(csr).public_key(), rsa.RSAPublicKey)
+    req = load_csr(csr)
+    assert isinstance(req.public_key(), rsa.RSAPublicKey)
+    assert isinstance(req.signature_hash_algorithm, hashes.SHA256)
 
 
 def test_common_name_too_long(env):
