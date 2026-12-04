@@ -1,6 +1,6 @@
 [project]
 name = "cert-helper"
-version = "0.2.1"
+version = "0.3.0"
 description = "A CLI utility to easily create private keys, CSRs and (self-signed) certificates."
 authors = [
     {name = "Alwyn Kik", email = "alwyn@kik.pw"},
