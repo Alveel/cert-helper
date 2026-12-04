@@ -28,7 +28,9 @@ logger = logging.getLogger(__name__)
 
 def write_new(path: Path, data: bytes, mode: int = 0o644) -> None:
     """Write a file that must not exist yet, created with ``mode``."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    # O_BINARY (Windows only) stops LF being written as CRLF.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, mode)
     with os.fdopen(fd, "wb") as file:
         file.write(data)
     logger.info("Saved %s", path)

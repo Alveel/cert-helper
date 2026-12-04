@@ -2,6 +2,7 @@ import datetime
 import itertools
 import re
 import stat
+import sys
 
 import pytest
 from click.testing import CliRunner
@@ -74,6 +75,12 @@ def files(directory):
     return [directory / f"{stem}.{kind}.pem" for kind in ("key", "csr", "crt")]
 
 
+def assert_owner_only(path):
+    """Mode 0600; Windows has no Unix file modes, so it is not checked there."""
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def load_csr(path):
     return x509.load_pem_x509_csr(path.read_bytes())
 
@@ -89,7 +96,7 @@ def test_request_writes_key_and_csr(env):
 
     [directory] = run_dirs(env, "example.org")
     key, csr, crt = files(directory)
-    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert_owner_only(key)
     assert not crt.exists()
     assert "BEGIN CERTIFICATE REQUEST" in result.stdout
 
@@ -144,7 +151,7 @@ def test_combined_format_is_owner_only_key_then_certificate(env):
         "example.org.key.pem",
     ]
     combined = directory / "example.org.combined.pem"
-    assert stat.S_IMODE(combined.stat().st_mode) == 0o600
+    assert_owner_only(combined)
     assert pem_labels(combined) == ["EC PRIVATE KEY", "CERTIFICATE"]
 
     data = combined.read_bytes()
@@ -233,7 +240,7 @@ def test_p12_format_with_password_from_env(env, monkeypatch):
         "example.org.p12",
     ]
     p12_path = directory / "example.org.p12"
-    assert stat.S_IMODE(p12_path.stat().st_mode) == 0o600
+    assert_owner_only(p12_path)
 
     p12 = load_p12(directory, PASSWORD)
     stored = serialization.load_pem_private_key(
@@ -772,7 +779,7 @@ def test_finish_combined_and_p12_include_key_and_chain(env, ca, monkeypatch):
     directory = finish_dir(env, ca)
     assert names(directory) == ["example.org.combined.pem", "example.org.p12"]
     combined = directory / "example.org.combined.pem"
-    assert stat.S_IMODE(combined.stat().st_mode) == 0o600
+    assert_owner_only(combined)
     assert combined.read_bytes() == ca.key_path.read_bytes() + to_pem(
         ca.leaf, ca.int2, ca.int1
     )

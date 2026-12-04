@@ -15,23 +15,35 @@ Built on [cryptography], [click] and [PyYAML].
 
 ## Install
 
-Requires [uv] (which fetches Python 3.13+ if needed), or Python 3.13 with
-[pipx].
+Requires [uv] (which fetches Python 3.13+ if needed), or Python 3.13+ with
+[pipx]. Recommended:
 
 ```shell
-uv tool install git+https://github.com/Alveel/cert-helper.git
-pipx install git+https://github.com/Alveel/cert-helper.git
+uv tool install cert-helper
+```
+
+Or with pipx:
+
+```shell
+pipx install cert-helper
 ```
 
 This puts `cert-helper` on your `PATH`. Upgrade later with
-`uv tool upgrade cert-helper`. To install from another mirror, swap in its
-clone URL (`git+ssh://git@host/group/cert-helper.git` works too).
+`uv tool upgrade cert-helper` or `pipx upgrade cert-helper`.
 
 Try it once without installing:
 
 ```shell
-uvx --from git+https://github.com/Alveel/cert-helper.git cert-helper --help
+uvx cert-helper --help
 ```
+
+To install the latest development version from Git, use
+`uv tool install git+https://github.com/Alveel/cert-helper.git`.
+
+On Windows, files do not get mode 0600; they get the permissions of the
+folder they are written to. Keep the output folder in your own profile
+(for example under `C:\Users\<you>`): run `cert-helper` from there or pass
+`-o DIR`.
 
 ### Install from a private index
 
@@ -201,10 +213,30 @@ uv run pre-commit install   # run ruff on every commit
 uv run cert-helper --help   # run from the checkout
 ```
 
-GitHub Actions runs lint and tests on Python 3.13–3.14. GitLab CI runs lint,
+GitHub Actions runs lint, tests on Ubuntu (Python 3.13–3.15), macOS and
+Windows, and publishes `v*` tags to PyPI. GitLab CI runs lint,
 tests (on the image's Python) and build, and publishes `v*` tags to a private
 index; it is configured entirely through CI/CD variables, listed at the top of
 `.gitlab-ci.yml`.
+
+### Releasing
+
+1. Bump the version: `uv version --bump minor` (or `patch`, `major`), and
+   commit.
+2. Tag it `vX.Y.Z`, matching the version: `git tag v0.4.0`.
+3. Push the commit and the tag to GitHub.
+
+The `Release` workflow checks that the tag matches the project version,
+builds sdist and wheel, and publishes them to PyPI with Trusted Publishing
+(no stored token).
+
+One-time setup:
+
+- On PyPI, add a trusted publisher (a "pending publisher" if the project
+  does not exist yet): owner `Alveel`, repository `cert-helper`, workflow
+  `release.yaml`, environment `pypi`.
+- On GitHub, create the `pypi` environment. Under its deployment branches
+  and tags, allow tags matching `v*`; a `main`-only rule blocks tag runs.
 
 [cryptography]: https://cryptography.io/
 [click]: https://click.palletsprojects.com/
