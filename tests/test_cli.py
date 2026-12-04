@@ -469,7 +469,7 @@ def test_init_prompts_and_matches_flags(env):
     assert result.exit_code == 0, result.output
     assert "Country" in result.output
     assert "length must be >= 2 and <= 2" in result.output
-    assert safe_load(prompted.read_text()) == {
+    assert safe_load(prompted.read_text(encoding="utf-8")) == {
         "nameoid": {
             "COUNTRY_NAME": "NL",
             "STATE_OR_PROVINCE_NAME": "Zuid-Holland",
